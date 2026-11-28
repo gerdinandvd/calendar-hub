@@ -3,8 +3,9 @@
 import os
 from pathlib import Path
 
-from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
+
+from app.adapters.sqlite.engine import make_sqlite_engine
 
 
 def sqlite_path() -> Path:
@@ -13,17 +14,4 @@ def sqlite_path() -> Path:
 
 def make_engine(path: Path | None = None) -> Engine:
     db_path = sqlite_path() if path is None else path
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    engine = create_engine(
-        f"sqlite:///{db_path.as_posix()}",
-        connect_args={"check_same_thread": False, "timeout": 30},
-    )
-
-    @event.listens_for(engine, "connect")
-    def _wal(dbapi_connection, _connection_record) -> None:
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA synchronous=NORMAL")
-        cursor.close()
-
-    return engine
+    return make_sqlite_engine(db_path)
