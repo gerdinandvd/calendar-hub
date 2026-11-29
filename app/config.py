@@ -27,6 +27,7 @@ class Settings:
     litestream_status_path: str
     litestream_heartbeat_path: str
     kopia_status_path: str
+    ics_allow_hosts: frozenset[str] = frozenset()
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> Settings:
@@ -47,7 +48,12 @@ class Settings:
                 "HUB_LITESTREAM_HEARTBEAT_PATH", ""
             ).strip(),
             kopia_status_path=env.get("HUB_KOPIA_STATUS_PATH", "").strip(),
+            ics_allow_hosts=_host_set(env.get("HUB_ICS_ALLOW_HOSTS", "")),
         )
+
+
+def _host_set(raw: str) -> frozenset[str]:
+    return frozenset(item.strip().lower() for item in raw.split(",") if item.strip())
 
 
 def _positive_float(raw: str, default: float) -> float:

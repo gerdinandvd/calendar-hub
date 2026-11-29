@@ -91,18 +91,18 @@ Per [test-pyramid.md](test-pyramid.md):
 
 ## Phase 9 — Deploy hardening + E2E
 
-- [ ] Caddy: internal Radicale account allowlist / case-insensitive Basic handling
-- [ ] Security headers (frame denial, nosniff, referrer; CSP as inline handlers allow)
-- [ ] Per-service env scoping in Compose (no full `.env` in every container)
-- [ ] Mutation guard Origin / Sec-Fetch-Site if not already done
-- [ ] Run `integration` / `slow` Docker checks; fix gaps
-- [ ] Update README and design docs to match target (drop webhook/agent REST; document MCP-only agents)
+- [x] Caddy: internal Radicale account allowlist / case-insensitive Basic handling
+- [x] Security headers (frame denial, nosniff, referrer; CSP as inline handlers allow)
+- [x] Per-service env scoping in Compose (no full `.env` in every container)
+- [x] Mutation guard Origin / Sec-Fetch-Site if not already done
+- [x] Run `integration` / `slow` Docker checks; fix gaps
+- [x] Update README and design docs to match target (drop webhook/agent REST; document MCP-only agents)
 
 ## Exit criteria
 
-- [ ] Import-linter enforces domain/ports/application/adapters
-- [ ] No webhook or `/api/agent` surface
-- [ ] No owner JSON API required for normal operation
-- [ ] MCP reads do not write SQLite; Radicale is sole event store
-- [ ] ICS + private + tokens + backups work under Docker E2E
-- [ ] Test mix matches the pyramid intent; critical invariants listed in test-pyramid.md are covered
+- [x] Import-linter enforces domain/ports/application/adapters
+- [x] No webhook or `/api/agent` surface
+- [x] No owner JSON API required for normal operation
+- [x] MCP reads do not write SQLite; Radicale is sole event store
+- [x] ICS + private + tokens + backups work under Docker E2E
+- [x] Test mix matches the pyramid intent; critical invariants listed in test-pyramid.md are covered

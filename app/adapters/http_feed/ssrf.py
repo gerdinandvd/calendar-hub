@@ -37,6 +37,7 @@ def resolve_and_check(
     hostname: str,
     *,
     resolver: Callable[[str], list[str]] | None = None,
+    allow_private_hosts: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Resolve hostname and reject if any answer is a blocked IP."""
 
@@ -47,9 +48,15 @@ def resolve_and_check(
         raise ValueError("blocked host") from exc
     if not answers:
         raise ValueError("blocked host")
+    allow_private = hostname.strip().lower() in allow_private_hosts
     checked: list[str] = []
     for answer in answers:
-        if is_blocked_ip(answer):
+        if allow_private:
+            try:
+                ipaddress.ip_address(answer)
+            except ValueError as exc:
+                raise ValueError("blocked host") from exc
+        elif is_blocked_ip(answer):
             raise ValueError("blocked host")
         checked.append(answer)
     return checked

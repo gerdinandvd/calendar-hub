@@ -50,9 +50,15 @@ def _perf_timeout_seconds() -> float:
     return timeout
 
 
-def _compose(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _compose(
+    root: Path, *args: str, override: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    cmd = ["docker", "compose", "-f", "compose.yaml"]
+    if override is not None:
+        cmd.extend(["-f", str(override)])
+    cmd.extend(args)
     return subprocess.run(
-        ["docker", "compose", *args],
+        cmd,
         cwd=root,
         check=False,
         capture_output=True,
@@ -60,6 +66,19 @@ def _compose(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
         encoding="utf-8",
         errors="replace",
     )
+
+
+def _env_map(service: dict) -> dict[str, str]:
+    raw = service.get("environment") or {}
+    if isinstance(raw, dict):
+        return {
+            str(key): "" if value is None else str(value) for key, value in raw.items()
+        }
+    found: dict[str, str] = {}
+    for item in raw:
+        key, value = str(item).split("=", 1)
+        found[key] = value
+    return found
 
 
 def _parse_ps(stdout: str) -> list[dict]:
@@ -193,7 +212,7 @@ def _published_ports(item: dict) -> list[int]:
 
 
 @pytest.fixture(scope="module")
-def stack() -> Iterator[dict[str, str]]:
+def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, str]]:
     env_path = ROOT / ".env"
     created_env = False
     if not env_path.exists():
@@ -202,16 +221,27 @@ def stack() -> Iterator[dict[str, str]]:
             encoding="utf-8",
         )
         created_env = True
-    up = _compose(ROOT, "up", "-d", "--build", "--wait")
+    # Only the E2E stack allows fetching the local test feed on host.docker.internal.
+    override = tmp_path_factory.mktemp("e2e-compose") / "e2e-override.yaml"
+    override.write_text(
+        "services:\n"
+        "  hub:\n"
+        "    extra_hosts:\n"
+        '      - "host.docker.internal:host-gateway"\n'
+        "    environment:\n"
+        "      HUB_ICS_ALLOW_HOSTS: host.docker.internal\n",
+        encoding="utf-8",
+    )
+    up = _compose(ROOT, "up", "-d", "--build", "--wait", override=override)
     try:
         if up.returncode != 0:
-            logs = _compose(ROOT, "logs", "--no-color")
+            logs = _compose(ROOT, "logs", "--no-color", override=override)
             raise AssertionError(
                 up.stdout + "\n" + up.stderr + "\n" + logs.stdout + "\n" + logs.stderr
             )
         yield _load_env(env_path)
     finally:
-        _compose(ROOT, "down", "--volumes", "--remove-orphans")
+        _compose(ROOT, "down", "--volumes", "--remove-orphans", override=override)
         if created_env:
             env_path.unlink(missing_ok=True)
 
@@ -236,8 +266,21 @@ def test_stack_cold_start(stack: dict[str, str]) -> None:
 
     config = _compose(ROOT, "config", "--format", "json")
     assert config.returncode == 0, config.stderr
-    hub_volumes = json.loads(config.stdout)["services"]["hub"].get("volumes") or []
+    parsed_config = json.loads(config.stdout)
+    hub_volumes = parsed_config["services"]["hub"].get("volumes") or []
     assert all("radicale" not in json.dumps(volume) for volume in hub_volumes)
+
+    # Verify per-service secret scoping in production compose.yaml.
+    service_envs = {
+        name: _env_map(svc) for name, svc in parsed_config["services"].items()
+    }
+    assert "HUB_SECRET_KEY" in service_envs["hub"]
+    for other in ("radicale", "caddy", "litestream", "backup"):
+        assert "HUB_SECRET_KEY" not in service_envs[other], other
+    assert "HUB_PASSWORD" not in service_envs["hub"]
+    assert "HUB_INTERNAL_PASSWORD" not in service_envs["caddy"]
+    assert "KOPIA_PASSWORD" not in service_envs["hub"]
+    assert "HUB_ICS_ALLOW_HOSTS" not in service_envs["hub"]
 
     probe = socket.socket()
     probe.settimeout(2)
@@ -247,8 +290,15 @@ def test_stack_cold_start(stack: dict[str, str]) -> None:
         probe.close()
 
     owner = _basic(stack["HUB_USER"], stack["HUB_PASSWORD"])
-    status, raw, _ = _https("GET", "/api/health", {"Authorization": owner})
+    status, headers, raw = _exchange("GET", "/api/health", {"Authorization": owner})
     assert status == 200, raw[:300]
+    assert headers.get("x-frame-options") == "DENY"
+    assert headers.get("x-content-type-options") == "nosniff"
+    assert headers.get("referrer-policy") == "same-origin"
+    csp = headers.get("content-security-policy", "")
+    assert "script-src 'self'" in csp
+    assert "frame-ancestors 'none'" in csp
+    assert "server" not in headers
     body = json.loads(raw)
     assert body["sqlite"] == "ok"
     assert body["radicale"] == "ok"
@@ -287,6 +337,7 @@ def test_public_access_requires_owner_and_blocks_internal_account(
         f"basic {internal_token}",
         f"BASIC {internal_token}",
         f"Basic  {internal_token}",
+        f"Basic\t{internal_token}",
     ):
         status, _, _ = _https(
             "PROPFIND",
@@ -294,6 +345,21 @@ def test_public_access_requires_owner_and_blocks_internal_account(
             {"Depth": "0", "Authorization": variant},
         )
         assert status == 401, variant
+
+    # Cross-site browser mutations are rejected by hub's MutationGuard even with owner auth.
+    status, _, _ = _exchange(
+        "POST",
+        "/sources",
+        {
+            "Authorization": owner,
+            "HX-Request": "true",
+            "Sec-Fetch-Site": "cross-site",
+            "Origin": "https://evil.example",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+        b"name=Blocked",
+    )
+    assert status == 403
 
     marker = "phase1-not-written"
     status, _, _ = _https(
@@ -580,7 +646,10 @@ def _listed_source_rows(owner: str) -> list[tuple[str, str]]:
     status, raw, _ = _https("GET", "/sources", {"Authorization": owner})
     assert status == 200, raw[:300]
     html = raw.decode("utf-8", errors="replace")
-    return re.findall(r'<td><a href="/sources/([^"]+)">([^<]+)</a></td>', html)
+    return re.findall(
+        r'<tr>\s*<td><a href="/sources/([^"]+)">([^<]+)</a></td>',
+        html,
+    )
 
 
 def _make_room(owner: str, needed: int) -> None:
@@ -597,7 +666,7 @@ def _sync_page_status(owner: str, name: str) -> str:
     assert status == 200, raw[:300]
     html = raw.decode("utf-8", errors="replace")
     match = re.search(
-        rf"<td>{re.escape(name)}</td>\s*<td>[^<]*</td>\s*<td>([^<]+)</td>",
+        rf'<td>(?:<a href="/sources/[^"]+">)?{re.escape(name)}(?:</a>)?</td>\s*<td>[^<]*</td>\s*<td>([^<]+)</td>',
         html,
     )
     assert match is not None, html[:500]

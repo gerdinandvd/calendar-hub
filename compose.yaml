@@ -1,9 +1,14 @@
 services:
   hub:
     build: .
-    env_file:
-      - ${HUB_ENV_FILE:-.env}
     environment:
+      HUB_SQLITE_PATH: ${HUB_SQLITE_PATH:-/data/hub.sqlite}
+      HUB_HOST: ${HUB_HOST:-localhost:8443}
+      HUB_USER: ${HUB_USER:?HUB_USER is required}
+      HUB_INTERNAL_USER: ${HUB_INTERNAL_USER:?HUB_INTERNAL_USER is required}
+      HUB_INTERNAL_PASSWORD: ${HUB_INTERNAL_PASSWORD:?HUB_INTERNAL_PASSWORD is required}
+      HUB_SECRET_KEY: ${HUB_SECRET_KEY:?HUB_SECRET_KEY is required}
+      HUB_ICS_TIMEOUT: ${HUB_ICS_TIMEOUT:-30}
       HUB_RADICALE_URL: http://radicale:5232
       HUB_LITESTREAM_STATUS_PATH: /status/litestream-sync
       HUB_LITESTREAM_HEARTBEAT_PATH: /status/litestream-heartbeat
@@ -32,9 +37,11 @@ services:
 
   radicale:
     image: tomsquest/docker-radicale:3.8.1.1
-    env_file:
-      - ${HUB_ENV_FILE:-.env}
     environment:
+      HUB_USER: ${HUB_USER:?HUB_USER is required}
+      HUB_PASSWORD: ${HUB_PASSWORD:?HUB_PASSWORD is required}
+      HUB_INTERNAL_USER: ${HUB_INTERNAL_USER:?HUB_INTERNAL_USER is required}
+      HUB_INTERNAL_PASSWORD: ${HUB_INTERNAL_PASSWORD:?HUB_INTERNAL_PASSWORD is required}
       TAKE_FILE_OWNERSHIP: "true"
     volumes:
       - radicale-data:/data
@@ -60,8 +67,11 @@ services:
 
   caddy:
     image: caddy:2.11.7
-    env_file:
-      - ${HUB_ENV_FILE:-.env}
+    environment:
+      HUB_USER: ${HUB_USER:?HUB_USER is required}
+      HUB_PASSWORD: ${HUB_PASSWORD:?HUB_PASSWORD is required}
+      HUB_CADDY_SITES: ${HUB_CADDY_SITES:-localhost, 127.0.0.1}
+      HUB_TLS: ${HUB_TLS:-internal}
     ports:
       - "${HUB_HTTPS_PORT:-8443}:443"
     volumes:
@@ -86,10 +96,10 @@ services:
 
   litestream:
     image: litestream/litestream:0.5.18
-    env_file:
-      - ${HUB_ENV_FILE:-.env}
     environment:
       LITESTREAM_REPLICA_URL: ${LITESTREAM_REPLICA_URL:-file:///replica/hub}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
     entrypoint: ["/bin/sh", "/usr/local/bin/calendar-hub-litestream.sh"]
     volumes:
       - hub-data:/data
@@ -112,12 +122,14 @@ services:
   backup:
     image: kopia/kopia:0.23.1
     hostname: backup
-    env_file:
-      - ${HUB_ENV_FILE:-.env}
     environment:
       KOPIA_PASSWORD: ${KOPIA_PASSWORD:-local-dev-only}
       KOPIA_REPOSITORY: ${KOPIA_REPOSITORY:-filesystem}
       KOPIA_REPO_PATH: ${KOPIA_REPO_PATH:-/repo}
+      KOPIA_PREFIX: ${KOPIA_PREFIX:-radicale}
+      B2_BUCKET: ${B2_BUCKET:-}
+      B2_KEY_ID: ${B2_KEY_ID:-}
+      B2_KEY: ${B2_KEY:-}
       KOPIA_CACHE_DIRECTORY: /cache
       KOPIA_CONFIG_PATH: /cache/kopia.config
       KOPIA_LOG_DIR: /cache/log
