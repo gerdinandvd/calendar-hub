@@ -305,19 +305,46 @@ def test_payload_validation_edge_cases() -> None:
             merge_patch_payload(patched, bad_patch, "UTC", dtstamp="20310101T020000Z")
 
 
-def test_rate_limiter_is_limited_and_bounded_keys() -> None:
+def test_rate_limiter_isolation_non_extending_ban_and_bounded_keys() -> None:
     limiter = InMemoryRateLimiter(limit=2, window=60.0, max_keys=3)
     assert limiter.is_limited("ip:1", now=10.0) is False
     assert limiter.allow("ip:1", now=10.0) is True
     assert limiter.allow("ip:1", now=11.0) is True
     assert limiter.is_limited("ip:1", now=12.0) is True
-    assert limiter.is_limited("ip:1", now=13.0) is True
+    # Denied calls do not extend the ban window, and other keys stay unaffected.
+    assert limiter.allow("ip:1", now=13.0) is False
+    assert limiter.is_limited("ip:2", now=13.0) is False
+    assert limiter.allow("ip:2", now=13.0) is True
     assert limiter.is_limited("ip:1", now=71.0) is False
     assert limiter.allow("ip:1", now=71.0) is True
 
     for idx in range(10):
         assert limiter.allow(f"ip:{idx}", now=100.0 + idx) is True
     assert len(limiter._hits) <= 3
+
+
+def test_window_and_budget_boundary_cases() -> None:
+    # Exact 366-day window allowed; 367-day rejected.
+    win = parse_window("2030-01-01", "2031-01-02")
+    assert (win.end - win.start).days == 366
+    with pytest.raises(ValidationError):
+        parse_window("2030-01-01", "2031-01-03")
+
+    # Under budget stays untouched; single oversized item still keeps 1 event with offset cursor.
+    small = {
+        "events": [{"id": "e0", "summary": "hi"}],
+        "pagination": {"count": 1, "truncated": False, "next_cursor": None},
+    }
+    assert fit_response_budget(small, 5, max_bytes=1024) is small
+
+    single_big = {
+        "events": [{"id": "e0", "summary": "x" * 200}],
+        "pagination": {"count": 1, "truncated": False, "next_cursor": None},
+    }
+    trimmed = fit_response_budget(single_big, 5, max_bytes=50)
+    assert trimmed["pagination"]["count"] == 1
+    assert trimmed["pagination"]["truncated"] is True
+    assert trimmed["pagination"]["next_cursor"] == encode_cursor(6)
 
 
 def test_confirm_store_scopes_to_token_id_and_enforces_ttl_and_replay() -> None:
