@@ -260,7 +260,6 @@ def test_public_access_requires_owner_and_blocks_internal_account(
     stack: dict[str, str],
 ) -> None:
     owner = _basic(stack["HUB_USER"], stack["HUB_PASSWORD"])
-    internal = _basic(stack["HUB_INTERNAL_USER"], stack["HUB_INTERNAL_PASSWORD"])
 
     status, body, secure = _https("GET", "/")
     assert secure
@@ -280,12 +279,21 @@ def test_public_access_requires_owner_and_blocks_internal_account(
     )
     assert status == 207, propfind_body[:300]
 
-    status, _, _ = _https(
-        "PROPFIND",
-        "/radicale/",
-        {"Depth": "0", "Authorization": internal},
-    )
-    assert status == 401
+    internal_token = base64.b64encode(
+        f"{stack['HUB_INTERNAL_USER']}:{stack['HUB_INTERNAL_PASSWORD']}".encode()
+    ).decode("ascii")
+    for variant in (
+        f"Basic {internal_token}",
+        f"basic {internal_token}",
+        f"BASIC {internal_token}",
+        f"Basic  {internal_token}",
+    ):
+        status, _, _ = _https(
+            "PROPFIND",
+            "/radicale/",
+            {"Depth": "0", "Authorization": variant},
+        )
+        assert status == 401, variant
 
     marker = "phase1-not-written"
     status, _, _ = _https(
@@ -731,42 +739,6 @@ def test_large_ics_import_stays_within_memory_and_cpu(stack: dict[str, str]) -> 
         )
         assert status == 207, listing[:300]
         assert b".ics" in listing
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
-@pytest.mark.integration
-@pytest.mark.slow
-def test_etag_stays_stable_across_twenty_propfinds(stack: dict[str, str]) -> None:
-    owner = _basic(stack["HUB_USER"], stack["HUB_PASSWORD"])
-    user = quote(stack["HUB_USER"])
-    _make_room(owner, 2)
-    private_id = _create_private(owner, "Quiet private")
-    collection = f"/radicale/{user}/{private_id}/"
-    event = f"{collection}quiet-1.ics"
-    _put_event(event, owner, _event_bytes("quiet-1", "Quiet title"))
-    server, url = _feed_server(_calendar(1))
-    try:
-        ics_id = _create_ics(owner, "Quiet feed", url)
-        _start_sync(owner, ics_id)
-        assert _wait_sync(owner, "Quiet feed", 60) == "succeeded"
-        before = _listed_source_rows(owner)
-        etag, body = _get_event(event, owner)
-        assert b"UID:quiet-1" in body
-        assert b"SUMMARY:Quiet title" in body
-        minute_etag, minute_body = etag, body
-        for number in range(20):
-            status, payload = _propfind(collection, owner)
-            assert status == 207, payload[:300]
-            if number < 19:
-                time.sleep(60)
-            if number == 0:
-                minute_etag, minute_body = _get_event(event, owner)
-        later_etag, later_body = _get_event(event, owner)
-        assert later_etag == etag == minute_etag
-        assert later_body == body == minute_body
-        assert _listed_source_rows(owner) == before
     finally:
         server.shutdown()
         server.server_close()

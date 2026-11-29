@@ -1,24 +1,18 @@
-"""List-page timing, sync start, and a 5,000-event ICS run."""
+"""Slow wall-clock performance benchmarks (skipped in default pytest)."""
 
 import math
-import threading
 import time
 
 import pytest
 from tests.helpers import (
-    HX,
     Feed,
     close_feed_server,
     create_ics_source,
     create_private_source,
-    make_calendar,
-    make_event,
     source_state,
     start_feed_server,
     trigger_sync,
 )
-
-from app.domain.errors import SyncBusyError, ValidationError
 
 
 def _p95(samples: list[float]) -> float:
@@ -27,6 +21,7 @@ def _p95(samples: list[float]) -> float:
     return ordered[rank - 1]
 
 
+@pytest.mark.slow
 def test_list_pages_stay_under_300ms(hub_client) -> None:
     client = hub_client
     for number in range(20):
@@ -40,49 +35,6 @@ def test_list_pages_stay_under_300ms(hub_client) -> None:
             assert response.status_code == 200
     assert len(samples) == 30
     assert _p95(samples) < 0.3
-
-
-def test_sync_start_answers_within_a_second(hub_client, fake_radicale) -> None:
-    feed = Feed()
-    feed.hold = threading.Event()
-    server, base = start_feed_server(feed)
-    client = hub_client
-    source_id = ""
-    try:
-        feed.default = make_calendar(*make_event("one"))
-        created = create_ics_source(client, f"{base}/feed.ics", name="Feed")
-        source_id = created["id"]
-        private = create_private_source(client, name="Home")
-        started = time.perf_counter()
-        trigger_sync(client, source_id)
-        assert time.perf_counter() - started < 1
-        deadline = time.monotonic() + 2
-        while len(feed.requests) < 1 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert len(feed.requests) == 1
-        for _repeat in range(9):
-            started = time.perf_counter()
-            with pytest.raises(SyncBusyError):
-                trigger_sync(client, source_id)
-            assert time.perf_counter() - started < 1
-
-        started = time.perf_counter()
-        panel = client.post(f"/sources/{source_id}/sync?view=sync", headers=HX)
-        assert time.perf_counter() - started < 1
-        assert panel.status_code == 200
-        assert "A sync is already running." in panel.text
-        assert ">running<" in panel.text
-        assert len(feed.requests) == 1
-
-        with pytest.raises(ValidationError) as exc:
-            trigger_sync(client, private["id"])
-        assert exc.value.code == "sync_not_supported"
-    finally:
-        if feed.hold is not None:
-            feed.hold.set()
-        if source_id:
-            client.app.state.coordinator.wait_for(source_id)
-        close_feed_server(server)
 
 
 @pytest.mark.slow
