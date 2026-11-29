@@ -33,12 +33,12 @@ Do not redesign the pyramid yet. Make the current suite editable during the move
 
 ## Phase 3 — Adapters foundation
 
-- [ ] `adapters/sqlite`: fresh schema (no webhook/Google columns); `PRAGMA foreign_keys=ON`; CASCADE FKs; migrations module owns DDL
-- [ ] `adapters/radicale`: implement `CalendarStore` with pooling, `REPORT` calendar-query, multiget
-- [ ] `adapters/http_feed`: bounded fetch + SSRF IP policy + redirect/port Authorization rules
-- [ ] `adapters/crypto`: AES-GCM only for ICS Authorization
-- [ ] Injectable `SyncCoordinator` replacing `sync/runner` module globals
-- [ ] Wire adapters in `main` lifespan; suite green
+- [x] `adapters/sqlite`: fresh schema (no webhook/Google columns); `PRAGMA foreign_keys=ON`; CASCADE FKs; migrations module owns DDL
+- [x] `adapters/radicale`: implement `CalendarStore` with pooling, `REPORT` calendar-query, multiget
+- [x] `adapters/http_feed`: bounded fetch + SSRF IP policy + redirect/port Authorization rules
+- [x] `adapters/crypto`: AES-GCM only for ICS Authorization
+- [x] Injectable `SyncCoordinator` replacing `sync/runner` module globals
+- [x] Wire adapters in `main` lifespan; suite green
 
 ## Phase 4 — Vertical slice: private sources + Admin UI
 

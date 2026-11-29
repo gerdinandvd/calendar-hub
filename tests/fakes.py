@@ -1,6 +1,9 @@
 """In-memory fakes shared by the test suite."""
 
+from __future__ import annotations
+
 import threading
+from datetime import datetime
 
 from app.radicale.client import RadicaleError
 
@@ -64,5 +67,22 @@ class FakeRadicale:
             if key.startswith(prefix) and key.lower().endswith(".ics")
         )
 
+    def query_events(
+        self,
+        path: str,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+    ) -> list[tuple[str, bytes]]:
+        self.calls.append(("query", path, start, end))
+        return [(href, self.events[href]) for href in self.list_event_hrefs(path)]
+
+    def multiget_events(self, path: str, hrefs: list[str]) -> list[tuple[str, bytes]]:
+        self.calls.append(("multiget", path, tuple(hrefs)))
+        return [(href, self.events[href]) for href in hrefs if href in self.events]
+
     def reachable(self) -> bool:
         return True
+
+    def close(self) -> None:
+        self.calls.append(("close",))

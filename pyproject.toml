@@ -150,7 +150,7 @@ ignore_imports = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "UI and API must not import sync, Radicale, db, secrets, or log"
+name = "UI and API must not import sync, Radicale, db, secrets, adapters, or log"
 type = "forbidden"
 source_modules = [
     "app.ui",
@@ -161,6 +161,7 @@ forbidden_modules = [
     "app.sync",
     "app.radicale",
     "app.db",
+    "app.adapters",
     "app.secrets",
     "app.log",
 ]
@@ -175,9 +176,16 @@ layers = [
     "app.api | app.ui | app.mcp",
     "app.services | app.health | app.i18n",
     "app.sync",
-    "app.radicale | app.db",
+    "app.adapters | app.radicale | app.db",
     "app.ports | app.config",
     "app.domain",
+]
+# Legacy session delegates engine construction to the sqlite adapter.
+ignore_imports = [
+    "app.db.session -> app.adapters.sqlite.engine",
+    "app.radicale.client -> app.adapters.radicale.client",
+    "app.secrets -> app.adapters.crypto.cipher",
+    "app.sync.runner -> app.adapters.sync.coordinator",
 ]
 
 [[tool.importlinter.contracts]]
@@ -195,6 +203,7 @@ forbidden_modules = [
     "app.health",
     "app.i18n",
     "app.sync",
+    "app.adapters",
     "app.radicale",
     "app.db",
     "app.secrets",
@@ -220,6 +229,7 @@ forbidden_modules = [
     "app.health",
     "app.i18n",
     "app.sync",
+    "app.adapters",
     "app.radicale",
     "app.db",
     "app.secrets",
@@ -244,9 +254,23 @@ forbidden_modules = [
     "app.health",
     "app.i18n",
     "app.sync",
+    "app.adapters",
     "app.radicale",
     "app.db",
     "app.secrets",
     "app.log",
     "app.access",
+]
+
+[[tool.importlinter.contracts]]
+name = "Adapters must not import presentation"
+type = "forbidden"
+source_modules = ["app.adapters"]
+forbidden_modules = [
+    "app.main",
+    "app.api",
+    "app.ui",
+    "app.mcp",
+    "app.services",
+    "fastapi",
 ]

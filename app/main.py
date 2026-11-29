@@ -7,6 +7,11 @@ from typing import Any
 from fastapi import FastAPI
 
 from app.access import install_access
+from app.adapters.crypto import AesGcmCipher
+from app.adapters.http_feed import HttpFeedFetcher
+from app.adapters.sqlite import SqliteUnitOfWork, make_sqlite_engine
+from app.adapters.sync import InProcessSyncCoordinator
+from app.adapters.system import StructuredAuditLogger, SystemClock
 from app.api.routers.agent import router as agent_router
 from app.api.routers.caldav_info import router as caldav_router
 from app.api.routers.health import router as health_router
@@ -15,7 +20,6 @@ from app.api.routers.sync import router as sync_router
 from app.api.routers.webhooks import router as webhooks_router
 from app.config import Settings
 from app.db.models import Base
-from app.db.session import make_engine
 from app.health import Heartbeat
 from app.log import configure_logging
 from app.mcp.auth import AgentBearerMiddleware
@@ -30,7 +34,7 @@ from app.services.sources.sync_ops import (
     ensure_sync_states,
     migrate_ics_collection_paths,
 )
-from app.sync.runner import arm
+from app.sync.runner import arm, set_coordinator
 from app.sync.scheduler import Scheduler
 from app.ui.pages import router as pages_router
 
@@ -60,13 +64,27 @@ _mcp_mount = _McpMount()
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
-    engine = make_engine(settings.sqlite_path)
+    engine = make_sqlite_engine(settings.sqlite_path)
     app.state.engine = engine
-    app.state.radicale = RadicaleClient(
+    app.state.uow = SqliteUnitOfWork(engine)
+    clock = SystemClock()
+    audit = StructuredAuditLogger()
+    app.state.clock = clock
+    app.state.audit = audit
+    app.state.cipher = (
+        AesGcmCipher(settings.secret_key) if settings.secret_key else None
+    )
+    app.state.feed_fetcher = HttpFeedFetcher(default_timeout=settings.ics_timeout)
+    calendar_store = RadicaleClient(
         base_url=settings.radicale_url,
         username=settings.radicale_internal_user,
         password=settings.radicale_internal_password,
     )
+    app.state.calendar_store = calendar_store
+    app.state.radicale = calendar_store
+    coordinator = InProcessSyncCoordinator(engine=engine, clock=clock, audit=audit)
+    app.state.coordinator = coordinator
+    set_coordinator(coordinator)
     heartbeat = None
     scheduler = None
     try:
@@ -99,6 +117,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await heartbeat.shutdown()
         if scheduler is not None:
             await scheduler.shutdown()
+        coordinator.stop_all()
+        calendar_store.close()
         engine.dispose()
 
 
