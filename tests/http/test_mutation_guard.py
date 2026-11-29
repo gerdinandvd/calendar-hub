@@ -101,6 +101,116 @@ def test_api_not_found_is_json_without_cors_and_mcp_is_guard_exempt(
         assert "access-control-allow-origin" not in response.headers
 
         # MCP bypasses MutationGuard (no HX-Request required) and hits bearer auth (401).
-        mcp = client.post("/mcp/", content=b"{}")
+        mcp = client.post(
+            "/mcp/",
+            content=b"{}",
+            headers={
+                "Origin": "https://evil.example",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        )
         assert mcp.status_code == 401
         assert mcp.json()["error"] == "unauthorized"
+
+
+def test_mutation_guard_enforces_sec_fetch_site_and_origin(
+    tmp_path: Path, monkeypatch
+) -> None:
+    hits = {"ui": 0, "api": 0}
+    with _client(tmp_path, monkeypatch) as client:
+
+        @client.app.post("/ui-probe")
+        def ui_probe() -> dict[str, bool]:
+            hits["ui"] += 1
+            return {"ok": True}
+
+        @client.app.post("/api/origin-probe")
+        def api_probe() -> dict[str, bool]:
+            hits["api"] += 1
+            return {"ok": True}
+
+        # Cross-site and same-site Sec-Fetch-Site are rejected even with HX-Request.
+        for bad_site in ("cross-site", "same-site", "unexpected"):
+            resp = client.post(
+                "/ui-probe",
+                headers={"HX-Request": "true", "Sec-Fetch-Site": bad_site},
+            )
+            assert resp.status_code == 403, bad_site
+            assert hits["ui"] == 0
+
+            api_resp = client.post(
+                "/api/origin-probe",
+                content=b"{}",
+                headers={
+                    "Content-Type": "application/json",
+                    "Sec-Fetch-Site": bad_site,
+                },
+            )
+            assert api_resp.status_code == 403, bad_site
+            assert api_resp.json()["error"] == "forbidden"
+            assert hits["api"] == 0
+
+        # Mismatched, null, malformed, or scheme-mismatched Origin is rejected.
+        for bad_headers in (
+            {"Origin": "https://evil.example"},
+            {"Origin": "null"},
+            {"Origin": "not-a-url"},
+            {"Origin": "http://testserver:9999"},
+            {"Origin": "http://testserver/extra"},
+            {"Origin": "http://testserver", "X-Forwarded-Proto": "https"},
+            {"Origin": "https://testserver"},
+            {"Origin": "http://testserver", "Host": ""},
+        ):
+            resp = client.post(
+                "/ui-probe",
+                headers={"HX-Request": "true", **bad_headers},
+            )
+            assert resp.status_code == 403, bad_headers
+            assert hits["ui"] == 0
+
+        # Allowed Sec-Fetch-Site and matching Origin pass through.
+        for ok_headers in (
+            {"Sec-Fetch-Site": "same-origin", "Origin": "http://testserver"},
+            {"Sec-Fetch-Site": "none"},
+            {
+                "Host": "localhost:8443",
+                "X-Forwarded-Proto": "https",
+                "Origin": "https://localhost:8443",
+                "Sec-Fetch-Site": "same-origin",
+            },
+            {
+                "Host": "cal.example:443",
+                "X-Forwarded-Proto": "https",
+                "Origin": "https://cal.example",
+            },
+        ):
+            resp = client.post(
+                "/ui-probe",
+                headers={"HX-Request": "true", **ok_headers},
+            )
+            assert resp.status_code == 200, ok_headers
+        assert hits["ui"] == 4
+
+
+def test_security_headers_and_static_app_script(hub_client: TestClient) -> None:
+    client = hub_client
+    for path, expected_status in (
+        ("/", 200),
+        ("/app.js", 200),
+        ("/api/missing", 404),
+    ):
+        resp = client.get(path)
+        assert resp.status_code == expected_status, path
+        assert resp.headers.get("x-frame-options") == "DENY"
+        assert resp.headers.get("x-content-type-options") == "nosniff"
+        assert resp.headers.get("referrer-policy") == "same-origin"
+        csp = resp.headers.get("content-security-policy", "")
+        assert "script-src 'self'" in csp
+        assert "'unsafe-eval'" not in csp
+        assert "frame-ancestors 'none'" in csp
+        assert "object-src 'none'" in csp
+
+    rejected = client.post("/sources", content=b"name=x")
+    assert rejected.status_code == 400
+    assert rejected.headers.get("x-frame-options") == "DENY"
+    assert rejected.headers.get("x-content-type-options") == "nosniff"

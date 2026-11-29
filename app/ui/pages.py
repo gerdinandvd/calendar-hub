@@ -421,3 +421,8 @@ def stylesheet() -> FileResponse:
 @router.get("/htmx.min.js")
 def htmx_script() -> FileResponse:
     return FileResponse(_ADMIN / "htmx.min.js", media_type="text/javascript")
+
+
+@router.get("/app.js")
+def app_script() -> FileResponse:
+    return FileResponse(_ADMIN / "app.js", media_type="text/javascript")
