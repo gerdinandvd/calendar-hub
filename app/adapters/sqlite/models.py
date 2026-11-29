@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import ForeignKey, Index, Integer, String, UniqueConstraint
+from sqlalchemy import ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -39,10 +39,11 @@ class SourceSecretRow(Base):
 
 
 class EventMappingRow(Base):
+    """ICS external-id reconciliation only."""
+
     __tablename__ = "event_mappings"
     __table_args__ = (
         UniqueConstraint("source_id", "external_id", name="uq_mapping_source_external"),
-        Index("ix_event_mappings_source_ical_uid", "source_id", "ical_uid"),
     )
 
     id: Mapped[str] = mapped_column(String, primary_key=True)

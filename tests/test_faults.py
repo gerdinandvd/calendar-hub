@@ -171,6 +171,16 @@ def test_ics_timeout_does_not_fail_another_source(
         slow = create_ics_source(client, f"{base}/slow.ics", name="Slow")
         feed.hold = threading.Event()
         monkeypatch.setenv("HUB_ICS_TIMEOUT", "0.2")
+        from app.adapters.http_feed import HttpFeedFetcher
+        from app.main import bind_feed_fetcher
+
+        bind_feed_fetcher(
+            client.app,
+            HttpFeedFetcher(
+                default_timeout=0.2,
+                host_addresses=lambda _host: ["127.0.0.1"],
+            ),
+        )
         assert trigger_sync(client, slow["id"]).status_code == 202
         assert wait_for(client.app.state.engine, slow["id"], timeout=3) == "error"
         failed = source_state(client.app.state.engine, slow["id"])

@@ -8,7 +8,6 @@ from fastapi.templating import Jinja2Templates
 
 from app.health import report as health_report
 from app.i18n import present, translator
-from app.services.sources.sync_ops import list_sync_status
 
 _LANGS = frozenset({"en", "nl"})
 _LANG_COOKIE = "hub_lang"
@@ -87,8 +86,36 @@ def _sentence(request: Request, text: str) -> str:
 
 
 def _sync_rows(request: Request) -> list[dict]:
+    from app.services.sources.sync_ops import list_sync_status
+
+    service = getattr(request.app.state, "ics_sync_service", None)
+    if service is None:
+        raw = list_sync_status(request.app.state.engine)
+    else:
+        raw = [
+            {
+                "id": item.id,
+                "name": item.name,
+                "kind": item.kind,
+                "kind_label": item.kind_label,
+                "status": item.status,
+                "status_label": item.status_label,
+                "last_success_at": item.last_success_at,
+                "last_error_at": item.last_error_at,
+                "last_error_message": item.last_error_message,
+                "events_seen": item.events_seen,
+                "events_upserted": item.events_upserted,
+                "events_deleted": item.events_deleted,
+            }
+            for item in service.list_sync_status()
+        ]
+        # Keep webhook rows visible until Phase 7 deletes that surface.
+        seen = {item["id"] for item in raw}
+        for item in list_sync_status(request.app.state.engine):
+            if item["kind"] == "webhook" and item["id"] not in seen:
+                raw.append(item)
     rows = []
-    for source in list_sync_status(request.app.state.engine):
+    for source in raw:
         row = dict(source)
         message = row.get("last_error_message") or ""
         if message:

@@ -1,4 +1,4 @@
-"""HTML pages. Mutations go through application use-cases (and legacy for ICS/webhook)."""
+"""HTML pages. Mutations go through application use-cases (webhook still legacy)."""
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
@@ -16,7 +16,6 @@ from app.services.sources import (
     delete_source,
     update_source,
 )
-from app.services.sources.sync_ops import start_sync
 from app.services.sources.webhook import rotate_webhook_secret
 from app.ui.render import (
     _ADMIN,
@@ -56,6 +55,10 @@ router = APIRouter()
 
 def _service(request: Request):
     return request.app.state.source_service
+
+
+def _sync_service(request: Request):
+    return request.app.state.ics_sync_service
 
 
 def _caldav_context(request: Request) -> dict:
@@ -148,6 +151,28 @@ async def create_source_page(request: Request, kind: str = "private") -> HTMLRes
                 errors=_errors(failure, request),
             )
         return _redirect(f"/sources/{result.id}")
+    if chosen == "ics":
+        try:
+            result = _service(request).create_ics(
+                name=form.get("name", ""),
+                timezone_name=None,
+                enabled=True,
+                ics_url=extra.get("ics_url"),
+                ics_allow_http=bool(extra.get("ics_allow_http")),
+                poll_seconds=extra.get("poll_seconds"),
+                ics_authorization_header=extra.get("ics_authorization_header"),
+            )
+        except DomainError as exc:
+            failure = domain_to_failure(exc)
+            return _form_fragment(
+                request,
+                mode=mode,
+                draft=_draft(
+                    form.get("name", ""), "Europe/Amsterdam", form=form, kind=chosen
+                ),
+                errors=_errors(failure, request),
+            )
+        return _redirect(f"/sources/{result.id}")
     result = create_source(
         request.app.state.engine,
         request.app.state.radicale,
@@ -194,6 +219,51 @@ async def update_source_page(source_id: str, request: Request) -> HTMLResponse:
                 source_id,
                 name=form.get("name", ""),
                 timezone_name=form.get("timezone", ""),
+            )
+        except NotFoundError:
+            raise HTTPException(status_code=404) from None
+        except DomainError as exc:
+            failure = domain_to_failure(exc)
+            return _form_fragment(
+                request,
+                mode="edit",
+                draft=_draft(
+                    form.get("name", ""),
+                    form.get("timezone", ""),
+                    source_id,
+                    form=form,
+                    source=found,
+                ),
+                errors=_errors(failure, request),
+                kind=found["kind"],
+            )
+        return _saved(request, source_id)
+    if found["kind"] == "ics":
+        extra, extra_error = _kind_values(form, "ics", create=False)
+        if isinstance(extra_error, SourceFailure):
+            return _form_fragment(
+                request,
+                mode="edit",
+                draft=_draft(
+                    form.get("name", ""),
+                    form.get("timezone", ""),
+                    source_id,
+                    form=form,
+                    source=found,
+                ),
+                errors=_errors(extra_error, request),
+                kind=found["kind"],
+            )
+        try:
+            _service(request).update_ics(
+                source_id,
+                name=form.get("name", ""),
+                timezone_name=form.get("timezone", ""),
+                ics_url=extra.get("ics_url"),
+                ics_allow_http=bool(extra.get("ics_allow_http")),
+                poll_seconds=extra.get("poll_seconds"),
+                ics_authorization_header=extra.get("ics_authorization_header"),
+                clear_ics_authorization=bool(extra.get("clear_ics_authorization")),
             )
         except NotFoundError:
             raise HTTPException(status_code=404) from None
@@ -264,7 +334,7 @@ async def set_enabled(source_id: str, request: Request) -> HTMLResponse:
     found = _find_source(request, source_id)
     if found is None:
         raise HTTPException(status_code=404)
-    if found["kind"] == "private":
+    if found["kind"] in {"private", "ics"}:
         try:
             _service(request).set_enabled(source_id, enabled=raw == "1")
         except NotFoundError:
@@ -293,29 +363,12 @@ async def delete_source_page(source_id: str, request: Request) -> HTMLResponse:
         raise HTTPException(status_code=404)
     confirm = form.get("confirm") == "true"
     if found["kind"] in {"private", "ics"}:
-        # ICS delete also goes through application once private path is proven;
-        # until Phase 5 ICS lifecycle lands, delete private via application and
-        # ICS via the same delete_source port path for cascade consistency.
-        if found["kind"] == "private":
-            try:
-                _service(request).delete_source(source_id, confirm=confirm)
-            except NotFoundError:
-                raise HTTPException(status_code=404) from None
-            except DomainError as exc:
-                return _after_mutation(
-                    request, source_id, domain_to_failure(exc).detail
-                )
-        else:
-            result = delete_source(
-                request.app.state.engine,
-                request.app.state.radicale,
-                source_id,
-                confirm=confirm,
-            )
-            if isinstance(result, SourceFailure):
-                if result.status == 404:
-                    raise HTTPException(status_code=404)
-                return _after_mutation(request, source_id, result.detail)
+        try:
+            _service(request).delete_source(source_id, confirm=confirm)
+        except NotFoundError:
+            raise HTTPException(status_code=404) from None
+        except DomainError as exc:
+            return _after_mutation(request, source_id, domain_to_failure(exc).detail)
     else:
         result = delete_source(
             request.app.state.engine,
@@ -347,11 +400,18 @@ def rotate_secret_page(source_id: str, request: Request) -> HTMLResponse:
 @router.post("/sources/{source_id}/sync")
 def sync_source_page(source_id: str, request: Request) -> HTMLResponse:
     form_error = ""
-    result = start_sync(request.app.state.engine, request.app.state.radicale, source_id)
-    if isinstance(result, SourceFailure):
-        if result.status == 404:
-            raise HTTPException(status_code=404)
-        form_error = result.detail
+    try:
+        _sync_service(request).start_sync(source_id)
+    except NotFoundError:
+        from app.services.sources import get_source
+
+        # Webhook rows are filtered out of the modern source repo until Phase 7.
+        found = get_source(request.app.state.engine, source_id)
+        if found is None:
+            raise HTTPException(status_code=404) from None
+        form_error = "sentence.sync_unused"
+    except DomainError as exc:
+        form_error = domain_to_failure(exc).detail
     view = request.query_params.get("view", "")
     if view == "sync":
         return _render(

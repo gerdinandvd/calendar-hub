@@ -1,6 +1,5 @@
 """ICS fetch and import. Parsing stays in ical; event writes go through apply."""
 
-import json
 import os
 import time
 from collections.abc import Callable
@@ -12,6 +11,8 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.db.models import Source, SourceSecret, SyncState
+from app.domain.ics_sync import dump_cursor as _dump_cursor
+from app.domain.ics_sync import load_cursor as _load_cursor
 from app.secrets import SecretKeyError, decrypt
 from app.sync.apply import (
     CAPACITY_MESSAGE,
@@ -78,32 +79,14 @@ class FeedSnapshot:
 
 
 def load_cursor(raw: str | None) -> FeedCursor | None:
-    if not raw:
+    found = _load_cursor(raw)
+    if found is None:
         return None
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(payload, dict):
-        return None
-    etag = payload.get("etag")
-    modified = payload.get("last_modified")
-    if not isinstance(etag, str) or not etag:
-        etag = None
-    if not isinstance(modified, str) or not modified:
-        modified = None
-    if etag is None and modified is None:
-        return None
-    return FeedCursor(etag=etag, last_modified=modified)
+    return FeedCursor(etag=found.etag, last_modified=found.last_modified)
 
 
 def dump_cursor(etag: str | None, last_modified: str | None) -> str | None:
-    if not etag and not last_modified:
-        return None
-    return json.dumps(
-        {"etag": etag, "last_modified": last_modified},
-        separators=(",", ":"),
-    )
+    return _dump_cursor(etag, last_modified)
 
 
 def load_feed(

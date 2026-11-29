@@ -1,4 +1,4 @@
-"""Private (and shared) source use-cases. Domain + ports + Settings only."""
+"""Private and ICS source use-cases. Domain + ports + Settings only."""
 
 from __future__ import annotations
 
@@ -7,6 +7,12 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from typing import Protocol
 
+from app.application.ics_lifecycle import IcsLifecycleMixin
+from app.application.source_create import (
+    assert_create_slot,
+    create_collection,
+    ensure_create_slot,
+)
 from app.config import Settings
 from app.domain.errors import (
     CalendarStoreError,
@@ -14,11 +20,11 @@ from app.domain.errors import (
     ConfigurationError,
     ConflictError,
     NotFoundError,
+    SecretKeyError,
     ValidationError,
 )
 from app.domain.sources import (
     KIND_STYLES,
-    MAX_SOURCES,
     STATUS_LABELS,
     KindStyle,
     collection_url,
@@ -36,7 +42,7 @@ from app.ports.repositories import (
     SyncStateRepository,
     TokenRepository,
 )
-from app.ports.system import AuditLogger, Clock
+from app.ports.system import AuditLogger, Cipher, Clock
 
 
 class _Transaction(Protocol):
@@ -88,7 +94,7 @@ class CalDavInfoView:
     collections: tuple[CalDavCollectionView, ...]
 
 
-class SourceService:
+class SourceService(IcsLifecycleMixin):
     """Owner-facing source lifecycle for the Admin UI."""
 
     def __init__(
@@ -98,12 +104,14 @@ class SourceService:
         clock: Clock,
         audit: AuditLogger,
         settings: Settings,
+        cipher: Cipher | None = None,
     ) -> None:
         self._uow = uow
         self._store = calendar_store
         self._clock = clock
         self._audit = audit
         self._settings = settings
+        self._cipher = cipher
 
     def create_private(
         self,
@@ -119,26 +127,8 @@ class SourceService:
         source_id = str(uuid.uuid4())
         path = private_collection_path(owner, source_id)
         stamp = self._clock.utc_stamp()
-        with self._uow.begin() as tx:
-            if tx.sources.count() >= MAX_SOURCES:
-                raise CapacityError(
-                    f"You can add at most {MAX_SOURCES} sources.",
-                    code="max_sources",
-                    limit=MAX_SOURCES,
-                )
-            if tx.sources.get_by_name(cleaned) is not None:
-                raise ConflictError(
-                    "That name is already in use.",
-                    field="name",
-                    code="name_in_use",
-                )
-        try:
-            self._store.create_collection(path, cleaned, style.color)
-        except CalendarStoreError as exc:
-            raise CalendarStoreError(
-                "The calendar could not be saved.",
-                operation="create",
-            ) from exc
+        assert_create_slot(self._uow, cleaned)
+        create_collection(self._store, path, cleaned, style.color)
         record = SourceRecord(
             id=source_id,
             kind=SourceKind.PRIVATE,
@@ -153,12 +143,7 @@ class SourceService:
         state = SyncStateRecord(source_id=source_id, status=SyncStatus.NA)
         try:
             with self._uow.begin() as tx:
-                if tx.sources.count() >= MAX_SOURCES:
-                    raise CapacityError(
-                        f"You can add at most {MAX_SOURCES} sources.",
-                        code="max_sources",
-                        limit=MAX_SOURCES,
-                    )
+                ensure_create_slot(tx, cleaned)
                 tx.sources.add(record)
                 tx.sync_states.add(state)
         except (CapacityError, ConflictError):
@@ -182,7 +167,7 @@ class SourceService:
         actor: str = "owner",
     ) -> SourceView:
         validate_private_update(name, timezone_name, enabled)
-        owner, host = require_owner_and_host(self._settings.user, self._settings.host)
+        _owner, host = require_owner_and_host(self._settings.user, self._settings.host)
         with self._uow.begin() as tx:
             current = tx.sources.get(source_id)
             if current is None:
@@ -265,7 +250,19 @@ class SourceService:
         enabled: bool,
         actor: str = "owner",
     ) -> SourceView:
-        return self.update_private(source_id, enabled=enabled, actor=actor)
+        with self._uow.begin() as tx:
+            current = tx.sources.get(source_id)
+            if current is None:
+                raise NotFoundError("Not found.")
+            kind = current.kind
+        if kind is SourceKind.PRIVATE:
+            return self.update_private(source_id, enabled=enabled, actor=actor)
+        if kind is SourceKind.ICS:
+            return self.update_ics(source_id, enabled=enabled, actor=actor)
+        raise ValidationError(
+            "Those fields are only for a private or ICS source.",
+            code="unsupported_kind",
+        )
 
     def delete_source(
         self,
@@ -283,6 +280,11 @@ class SourceService:
             current = tx.sources.get(source_id)
             if current is None:
                 raise NotFoundError("Not found.")
+            if current.kind not in {SourceKind.PRIVATE, SourceKind.ICS}:
+                raise ValidationError(
+                    "Those fields are only for a private or ICS source.",
+                    code="unsupported_kind",
+                )
             path = current.collection_path
         try:
             self._store.delete_collection(path)
@@ -373,6 +375,13 @@ class SourceService:
         """Replace the calendar store (used by tests and composition helpers)."""
 
         self._store = calendar_store
+
+    def _encrypt_header(self, header: str | None) -> str | None:
+        if not header:
+            return None
+        if self._cipher is None:
+            raise SecretKeyError("The secret key is not configured.")
+        return self._cipher.encrypt(header)
 
     def _view(
         self,

@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from app.domain.types import RunStats
 
 
 class DomainError(Exception):
@@ -52,10 +56,12 @@ class CapacityError(DomainError):
         *,
         code: str = "max_sources",
         limit: int | None = None,
+        stats: RunStats | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.limit = limit
+        self.stats = stats
 
 
 class ForbiddenError(DomainError):
@@ -81,13 +87,24 @@ class TimeValueError(DomainError, ValueError):
 class FeedFetchError(DomainError):
     """An ICS feed could not be fetched or read."""
 
+    def __init__(self, message: str = "", *, stats: RunStats | None = None) -> None:
+        super().__init__(message)
+        self.stats = stats
+
 
 class CalendarStoreError(DomainError):
     """The calendar store could not complete a change."""
 
-    def __init__(self, message: str = "", *, operation: str = "") -> None:
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        operation: str = "",
+        stats: RunStats | None = None,
+    ) -> None:
         super().__init__(message)
         self.operation = operation
+        self.stats = stats
 
 
 class SyncBusyError(DomainError):
@@ -96,6 +113,10 @@ class SyncBusyError(DomainError):
 
 class SyncStoppedError(DomainError):
     """The process is stopping; the sync did not finish."""
+
+    def __init__(self, message: str = "", *, stats: RunStats | None = None) -> None:
+        super().__init__(message)
+        self.stats = stats
 
 
 class SecretKeyError(DomainError):

@@ -140,9 +140,14 @@ def test_repositories_round_trip_records(tmp_path: Path) -> None:
             assert tx.sync_states.get("src-2") is not None
             assert tx.tokens.get_by_hash("hash") is not None
             assert tx.mappings.get_by_external("src-2", "ext-2") is not None
-            assert tx.mappings.get_by_uid("src-2", "uid-2") is not None
             assert len(tx.mappings.list_live("src-2")) == 1
+            assert len(tx.mappings.list_for_source("src-2")) == 1
             tx.mappings.remember_delete("map-1", "2026-01-02T00:00:00Z")
             assert tx.mappings.list_live("src-2") == []
+            assert len(tx.mappings.list_for_source("src-2")) == 1
+            tx.mappings.remember_delete_batch(["map-1"], "2026-01-03T00:00:00Z")
+            deleted = tx.mappings.list_for_source("src-2")[0]
+            assert deleted.deleted_at == "2026-01-03T00:00:00Z"
+            assert deleted.last_synced_at == "2026-01-03T00:00:00Z"
     finally:
         engine.dispose()

@@ -18,6 +18,7 @@ from app.api.routers.health import router as health_router
 from app.api.routers.sources import router as sources_router
 from app.api.routers.sync import router as sync_router
 from app.api.routers.webhooks import router as webhooks_router
+from app.application.ics_sync import IcsSyncService
 from app.application.sources import SourceService
 from app.config import Settings
 from app.db.models import Base
@@ -28,6 +29,7 @@ from app.mcp.runtime import bind as bind_mcp
 from app.mcp.server import build_mcp_app
 from app.mcp.server import mcp as mcp_server
 from app.ports.calendar_store import CalendarStore
+from app.ports.feed import FeedFetcher
 from app.radicale.client import RadicaleClient
 from app.services.agent import ConfirmStore
 from app.services.agent.query import ensure_mapping_uid_index
@@ -64,7 +66,7 @@ _mcp_mount = _McpMount()
 
 
 def bind_calendar_store(app: FastAPI, store: CalendarStore) -> None:
-    """Keep calendar store, scheduler, and SourceService pointing at the same store."""
+    """Keep calendar store, scheduler, and services pointing at the same store."""
 
     app.state.calendar_store = store
     app.state.radicale = store
@@ -74,6 +76,18 @@ def bind_calendar_store(app: FastAPI, store: CalendarStore) -> None:
     service = getattr(app.state, "source_service", None)
     if service is not None:
         service.rebind_store(store)
+    sync_service = getattr(app.state, "ics_sync_service", None)
+    if sync_service is not None:
+        sync_service.rebind_store(store)
+
+
+def bind_feed_fetcher(app: FastAPI, fetcher: FeedFetcher) -> None:
+    """Replace the ICS feed fetcher (tests bind a localhost-friendly fetcher)."""
+
+    app.state.feed_fetcher = fetcher
+    sync_service = getattr(app.state, "ics_sync_service", None)
+    if sync_service is not None:
+        sync_service.rebind_fetcher(fetcher)
 
 
 @asynccontextmanager
@@ -87,10 +101,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     audit = StructuredAuditLogger()
     app.state.clock = clock
     app.state.audit = audit
-    app.state.cipher = (
-        AesGcmCipher(settings.secret_key) if settings.secret_key else None
-    )
-    app.state.feed_fetcher = HttpFeedFetcher(default_timeout=settings.ics_timeout)
+    cipher = AesGcmCipher(settings.secret_key) if settings.secret_key else None
+    app.state.cipher = cipher
+    feed_fetcher = HttpFeedFetcher(default_timeout=settings.ics_timeout)
+    app.state.feed_fetcher = feed_fetcher
     calendar_store = RadicaleClient(
         base_url=settings.radicale_url,
         username=settings.radicale_internal_user,
@@ -104,10 +118,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         clock=clock,
         audit=audit,
         settings=settings,
+        cipher=cipher,
     )
     coordinator = InProcessSyncCoordinator(engine=engine, clock=clock, audit=audit)
     app.state.coordinator = coordinator
     set_coordinator(coordinator)
+    app.state.ics_sync_service = IcsSyncService(
+        uow=cast(Any, uow),
+        calendar_store=calendar_store,
+        feed_fetcher=feed_fetcher,
+        coordinator=coordinator,
+        clock=clock,
+        audit=audit,
+        settings=settings,
+        cipher=cipher,
+    )
     heartbeat = None
     scheduler = None
     try:
@@ -129,7 +154,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         heartbeat = Heartbeat()
         app.state.heartbeat = heartbeat
         heartbeat.start()
-        scheduler = Scheduler(engine, app.state.radicale)
+        scheduler = Scheduler(
+            engine,
+            app.state.radicale,
+            driver=app.state.ics_sync_service,
+        )
         app.state.scheduler = scheduler
         scheduler.start()
         async with mcp_server.session_manager.run():

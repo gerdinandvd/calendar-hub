@@ -14,21 +14,34 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.adapters.sqlite.models import SyncStateRow
-from app.domain.errors import SyncBusyError, SyncStoppedError
-from app.domain.types import RunStats
+from app.domain.errors import (
+    CalendarStoreError,
+    CapacityError,
+    FeedFetchError,
+    SecretKeyError,
+    SyncBusyError,
+    SyncStoppedError,
+)
+from app.domain.types import ImportResult, RunStats
 from app.log import log_mutation
 from app.ports.system import AuditLogger, Clock
+
+SHUTDOWN_SECONDS = 30
+PROCESS_STOPPED = "sentence.process_stopped"
+SAVE_MESSAGE = "sentence.event_saved"
+CAPACITY_MESSAGE = "sentence.capacity"
+_FEED_MESSAGES = {
+    "feed_fetch": "sentence.feed_fetch",
+    "feed_timeout": "sentence.feed_timeout",
+    "feed_size": "sentence.feed_size",
+    "feed_read": "sentence.feed_read",
+}
 
 
 class _StatsLike(Protocol):
     seen: int
     upserted: int
     deleted: int
-
-
-SHUTDOWN_SECONDS = 30
-PROCESS_STOPPED = "sentence.process_stopped"
-SAVE_MESSAGE = "sentence.event_saved"
 
 
 class InProcessSyncCoordinator:
@@ -73,7 +86,7 @@ class InProcessSyncCoordinator:
         source_id: str,
         *,
         actor: str,
-        work: Callable[[], _StatsLike],
+        work: Callable[[], ImportResult | RunStats],
     ) -> None:
         lock = self._slot(source_id)
         if not lock.acquire(blocking=False):
@@ -91,9 +104,9 @@ class InProcessSyncCoordinator:
         source_id: str,
         *,
         actor: str,
-        work: Callable[[], _StatsLike],
+        work: Callable[[], ImportResult | RunStats],
         wait: bool = True,
-    ) -> _StatsLike:
+    ) -> RunStats:
         lock = self._slot(source_id)
         if not lock.acquire(blocking=wait):
             raise SyncBusyError()
@@ -103,19 +116,23 @@ class InProcessSyncCoordinator:
             if self._engine is not None:
                 self._mark_running(source_id, started)
             try:
-                stats = work()
+                outcome = work()
+                stats, cursor, save_cursor = _unpack(outcome)
                 if self._stop.is_set():
-                    raise SyncStoppedError(PROCESS_STOPPED)
+                    raise SyncStoppedError(PROCESS_STOPPED, stats=stats)
                 if self._engine is not None:
-                    self._mark_ok(source_id, stats)
-            except SyncStoppedError:
+                    self._mark_ok(
+                        source_id, stats, cursor=cursor, save_cursor=save_cursor
+                    )
+            except SyncStoppedError as exc:
+                stats = _stats_from(exc)
                 if self._engine is not None:
                     self._mark_error(source_id, PROCESS_STOPPED)
-                self._log(actor, source_id, run_id, started, "error", RunStats())
+                self._log(actor, source_id, run_id, started, "error", stats)
                 raise
             except Exception as exc:
-                message = getattr(exc, "message", SAVE_MESSAGE)
-                stats = getattr(exc, "stats", RunStats())
+                message = _message_for(exc)
+                stats = _stats_from(exc)
                 if self._engine is not None:
                     self._mark_error(source_id, message)
                 self._log(actor, source_id, run_id, started, "error", stats)
@@ -198,7 +215,7 @@ class InProcessSyncCoordinator:
         lock: threading.Lock,
         source_id: str,
         actor: str,
-        work: Callable[[], _StatsLike],
+        work: Callable[[], ImportResult | RunStats],
     ) -> None:
         thread = threading.Thread(
             target=self._background,
@@ -214,30 +231,32 @@ class InProcessSyncCoordinator:
         lock: threading.Lock,
         source_id: str,
         actor: str,
-        work: Callable[[], _StatsLike],
+        work: Callable[[], ImportResult | RunStats],
     ) -> None:
         run_id = str(uuid.uuid4())
         started = self._now()
-        stats: _StatsLike = RunStats()
+        stats: RunStats = RunStats()
         outcome = "error"
         try:
             try:
-                stats = work()
+                result = work()
+                stats, cursor, save_cursor = _unpack(result)
                 with self._final:
                     if self._stop.is_set():
                         if self._engine is not None:
                             self._mark_error(source_id, PROCESS_STOPPED)
                     else:
                         if self._engine is not None:
-                            self._mark_ok(source_id, stats)
+                            self._mark_ok(
+                                source_id,
+                                stats,
+                                cursor=cursor,
+                                save_cursor=save_cursor,
+                            )
                         outcome = "ok"
             except Exception as exc:
-                stats = getattr(exc, "stats", stats)
-                message = (
-                    PROCESS_STOPPED
-                    if self._stop.is_set()
-                    else getattr(exc, "message", SAVE_MESSAGE)
-                )
+                stats = _stats_from(exc, stats)
+                message = PROCESS_STOPPED if self._stop.is_set() else _message_for(exc)
                 with self._final:
                     if self._engine is not None:
                         self._mark_error(source_id, message)
@@ -345,3 +364,34 @@ class InProcessSyncCoordinator:
         if self._clock is not None:
             return self._clock.utc_stamp()
         return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _unpack(outcome: ImportResult | RunStats) -> tuple[RunStats, str | None, bool]:
+    if isinstance(outcome, ImportResult):
+        return outcome.stats, outcome.cursor, outcome.save_cursor
+    return outcome, None, False
+
+
+def _stats_from(exc: BaseException, fallback: RunStats | None = None) -> RunStats:
+    stats = getattr(exc, "stats", None)
+    if isinstance(stats, RunStats):
+        return stats
+    return fallback or RunStats()
+
+
+def _message_for(exc: BaseException) -> str:
+    if isinstance(exc, SyncStoppedError):
+        return PROCESS_STOPPED
+    if isinstance(exc, CapacityError):
+        return CAPACITY_MESSAGE
+    if isinstance(exc, CalendarStoreError):
+        return SAVE_MESSAGE
+    if isinstance(exc, SecretKeyError):
+        return "sentence.feed_fetch"
+    if isinstance(exc, FeedFetchError):
+        key = str(exc) if str(exc) else "feed_fetch"
+        return _FEED_MESSAGES.get(key, "sentence.feed_fetch")
+    message = getattr(exc, "message", None)
+    if isinstance(message, str) and message:
+        return message
+    return SAVE_MESSAGE

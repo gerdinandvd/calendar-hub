@@ -42,8 +42,15 @@ HEADER = "Bearer feed-marker-secret"
 
 
 def test_limits_are_the_design_defaults() -> None:
+    from app.adapters.http_feed.fetcher import MAX_BYTES as FEED_MAX_BYTES
+    from app.adapters.http_feed.fetcher import TIMEOUT_SECONDS as FEED_TIMEOUT
+    from app.domain.ics_sync import MAX_EVENTS
+
     assert TIMEOUT_SECONDS == 30
     assert MAX_BYTES == 20 * 1024 * 1024
+    assert FEED_TIMEOUT == 30.0
+    assert FEED_MAX_BYTES == 20 * 1024 * 1024
+    assert MAX_EVENTS == 20000
 
 
 def test_import_keeps_fields_and_a_second_run_does_not_rewrite(
@@ -231,6 +238,16 @@ def test_not_modified_and_failures_leave_the_collection(
         feed.content_length = None
         feed.hold = threading.Event()
         monkeypatch.setenv("HUB_ICS_TIMEOUT", "0.2")
+        from app.adapters.http_feed import HttpFeedFetcher
+        from app.main import bind_feed_fetcher
+
+        bind_feed_fetcher(
+            client.app,
+            HttpFeedFetcher(
+                default_timeout=0.2,
+                host_addresses=lambda _host: ["127.0.0.1"],
+            ),
+        )
         assert trigger_sync(client, created["id"]).status_code == 202
         assert wait_for(client.app.state.engine, created["id"], timeout=3) == "error"
         timed = source_state(client.app.state.engine, created["id"])
@@ -581,6 +598,7 @@ def _restamp(lines: list[str], stamp: str) -> list[str]:
 def test_event_limit_keeps_written_events_and_the_cursor(
     hub_client, fake_radicale, monkeypatch
 ) -> None:
+    monkeypatch.setattr("app.domain.ics_sync.MAX_EVENTS", 5)
     monkeypatch.setattr("app.sync.apply.MAX_EVENTS", 5)
     feed = Feed()
     server, base = start_feed_server(feed)

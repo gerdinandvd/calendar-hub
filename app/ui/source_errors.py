@@ -9,6 +9,8 @@ from app.domain.errors import (
     ConflictError,
     DomainError,
     NotFoundError,
+    SecretKeyError,
+    SyncBusyError,
     ValidationError,
 )
 from app.services.sources.types import SourceFailure, _failure, _field
@@ -16,7 +18,20 @@ from app.services.sources.types import SourceFailure, _failure, _field
 _FIELD_KEYS = {
     "empty_name": "sentence.enter_name",
     "invalid_timezone": "sentence.timezone",
+    "invalid_ics_url": "sentence.https",
+    "invalid_poll": "sentence.poll",
+    "invalid_authorization": "sentence.authorization",
+    "invalid_allow_http": "sentence.allow_http",
     "name": "sentence.name_used",
+}
+
+_VALIDATION_CODES = {
+    "confirm_required": (422, "sentence.confirm_delete", None),
+    "invalid_enabled": (422, "sentence.enabled", None),
+    "not_private": (422, "sentence.fields_ics", None),
+    "not_ics": (422, "sentence.fields_ics", None),
+    "sync_not_supported": (422, "sentence.sync_unused", "sync_not_supported"),
+    "sync_disabled": (422, "sentence.sync_off", "sync_disabled"),
 }
 
 
@@ -25,30 +40,32 @@ def domain_to_failure(exc: DomainError) -> SourceFailure:
 
     if isinstance(exc, NotFoundError):
         return _failure(404, "sentence.not_found")
+    if isinstance(exc, SyncBusyError):
+        return _failure(409, "sentence.sync_running", error="sync_running")
     if isinstance(exc, CapacityError):
+        if exc.code == "max_events":
+            return _failure(422, "sentence.capacity")
         return _failure(422, "sentence.max_sources")
     if isinstance(exc, ConflictError):
-        field = exc.field or "name"
-        return _field(field, "sentence.name_used")
+        return _field(exc.field or "name", "sentence.name_used")
     if isinstance(exc, ConfigurationError):
         return _failure(500, str(exc) if str(exc) else "sentence.secret_key")
+    if isinstance(exc, SecretKeyError):
+        return _failure(500, "sentence.secret_key")
     if isinstance(exc, CalendarStoreError):
         if exc.operation == "delete":
             return _failure(500, "sentence.calendar_deleted")
         return _failure(500, "sentence.calendar_saved")
     if isinstance(exc, ValidationError):
-        if exc.code == "confirm_required":
-            return _failure(422, "sentence.confirm_delete")
-        if exc.code == "invalid_enabled":
-            return _failure(422, "sentence.enabled")
-        if exc.code == "not_private":
-            return _failure(422, "sentence.fields_ics")
+        mapped = _VALIDATION_CODES.get(exc.code)
+        if mapped is not None:
+            status, detail, error = mapped
+            return _failure(status, detail, error=error)
         fields = {
             name: _FIELD_KEYS.get(code, code) for name, code in exc.fields.items()
         }
         if fields:
-            detail = " ".join(fields.values())
-            return _failure(422, detail, fields)
+            return _failure(422, " ".join(fields.values()), fields)
         return _failure(422, "sentence.enter_name")
     return _failure(500, "sentence.calendar_saved")
 
