@@ -1,48 +1,47 @@
-"""Layer-1 ICS sync domain rules and Layer-2 IcsSyncService behaviour."""
+"""Layer-2 IcsSyncService tests: import, fail-safe, capacity, faults, metadata, shutdown."""
 
 from __future__ import annotations
 
+import logging
+import re
+import socket
 import threading
-import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 from sqlalchemy.engine import Engine
 from tests.fakes import FakeRadicale
+from tests.helpers import event_path as mapped_event_path
+from tests.helpers import mapping_for, put_calls, source_mappings, source_state
 
-from app.adapters.sqlite import SqliteUnitOfWork, initialize_schema, make_sqlite_engine
+from app.adapters.radicale import RadicaleCalendarStore
+from app.adapters.sqlite import SqliteUnitOfWork
 from app.adapters.sync import InProcessSyncCoordinator
+from app.adapters.sync.coordinator import (
+    CAPACITY_MESSAGE,
+    PROCESS_STOPPED,
+    SAVE_MESSAGE,
+)
 from app.application.ics_sync import IcsSyncService
 from app.application.sources import SourceService
 from app.config import Settings
 from app.domain.errors import (
-    CapacityError,
     FeedFetchError,
+    SyncBusyError,
     SyncStoppedError,
     ValidationError,
 )
-from app.domain.ics_sync import (
-    deterministic_ical_uid,
-    dump_cursor,
-    event_path,
-    load_cursor,
-    plan_feed_meta,
-    plan_snapshot,
-    select_due_source_ids,
-)
+from app.domain.ical import parse_feed
+from app.domain.ics_sync import deterministic_ical_uid, event_path
 from app.domain.types import (
     CalendarEvent,
     CalendarObject,
-    EventMappingRecord,
     FeedCursor,
     FeedSnapshot,
     NotModified,
-    SourceKind,
-    SourceRecord,
-    SyncStateRecord,
-    SyncStatus,
 )
 
 
@@ -50,7 +49,7 @@ from app.domain.types import (
 class FakeClock:
     stamp: str = "2026-01-01T00:00:00Z"
 
-    def now(self):
+    def now(self) -> datetime:
         return datetime(2026, 1, 1, tzinfo=UTC)
 
     def utc_stamp(self) -> str:
@@ -81,7 +80,10 @@ class FakeCipher:
 class FakeFeedFetcher:
     def __init__(self) -> None:
         self.result: FeedSnapshot | NotModified | Exception | None = None
+        self.by_url: dict[str, FeedSnapshot | NotModified | Exception] = {}
         self.calls: list[dict] = []
+        self.hold: threading.Event | None = None
+        self.fetch_started = threading.Event()
 
     def fetch(
         self,
@@ -103,10 +105,14 @@ class FakeFeedFetcher:
                 "source_timezone": source_timezone,
             }
         )
-        if isinstance(self.result, Exception):
-            raise self.result
-        assert self.result is not None
-        return self.result
+        self.fetch_started.set()
+        if self.hold is not None:
+            self.hold.wait(5)
+        outcome = self.by_url.get(url, self.result)
+        if isinstance(outcome, Exception):
+            raise outcome
+        assert outcome is not None
+        return outcome
 
 
 def _settings(**overrides) -> Settings:
@@ -127,10 +133,15 @@ def _settings(**overrides) -> Settings:
     return Settings(**values)
 
 
-def _object(uid: str, version: str = "20261001T080000Z") -> CalendarObject:
+def _object(
+    uid: str,
+    version: str = "20261001T080000Z",
+    *,
+    summary: str | None = None,
+) -> CalendarObject:
     event = CalendarEvent(
         uid=uid,
-        summary=uid,
+        summary=summary or uid,
         description="",
         location="",
         status=None,
@@ -143,168 +154,17 @@ def _object(uid: str, version: str = "20261001T080000Z") -> CalendarObject:
     return CalendarObject(uid=uid, version=version, components=(event,))
 
 
-def _mapping(
-    source_id: str,
-    external_id: str,
-    *,
-    ical_uid: str | None = None,
-    version: str = "20261001T080000Z",
-    deleted_at: str | None = None,
-) -> EventMappingRecord:
-    return EventMappingRecord(
-        id=str(uuid.uuid4()),
-        source_id=source_id,
-        external_id=external_id,
-        ical_uid=ical_uid or deterministic_ical_uid(source_id, external_id),
-        external_version=version,
-        last_synced_at="2026-01-01T00:00:00Z",
-        deleted_at=deleted_at,
-    )
-
-
-def test_deterministic_ical_uid_is_stable_and_safe() -> None:
-    first = deterministic_ical_uid("src", "messy uid:with spaces")
-    second = deterministic_ical_uid("src", "messy uid:with spaces")
-    assert first == second
-    assert " " not in first
-    assert ":" not in first
-    assert deterministic_ical_uid("src", "other") != first
-
-
-def test_load_and_dump_cursor() -> None:
-    assert load_cursor(None) is None
-    assert load_cursor("{") is None
-    assert dump_cursor(None, None) is None
-    raw = dump_cursor('"e1"', "Wed, 01 Jan 2026")
-    assert raw is not None
-    cursor = load_cursor(raw)
-    assert cursor is not None
-    assert cursor.etag == '"e1"'
-    assert cursor.last_modified == "Wed, 01 Jan 2026"
-
-
-def test_plan_snapshot_upsert_verify_delete_and_capacity() -> None:
-    source_id = "src-1"
-    existing = [
-        _mapping(source_id, "keep", version="v1"),
-        _mapping(source_id, "gone", version="v1"),
-        _mapping(source_id, "soft", version="v1", deleted_at="2026-01-01T00:00:00Z"),
-    ]
-    objects = (
-        _object("keep", "v1"),
-        _object("new", "v1"),
-        _object("soft", "v2"),
-    )
-    plan = plan_snapshot(
-        source_id,
-        "/owner/ics-src-1/",
-        objects,
-        existing,
-        live_count=1,
-        max_events=3,
-    )
-    assert plan.capacity_exceeded is False
-    by_uid = {item.obj.uid: item for item in plan.to_upsert}
-    assert by_uid["keep"].verify_unchanged is True
-    assert by_uid["keep"].is_new is False
-    assert by_uid["new"].is_new is True
-    assert by_uid["soft"].is_new is True
-    assert by_uid["soft"].ical_uid == existing[2].ical_uid
-    assert [item.external_id for item in plan.to_delete] == ["gone"]
-
-    blocked = plan_snapshot(
-        source_id,
-        "/owner/ics-src-1/",
-        (_object("keep", "v1"), _object("new-a", "v1"), _object("new-b", "v1")),
-        [_mapping(source_id, "keep")],
-        live_count=2,
-        max_events=3,
-    )
-    assert blocked.capacity_exceeded is True
-    assert [item.obj.uid for item in blocked.to_upsert] == ["keep", "new-a"]
-    assert blocked.to_delete == ()
-
-
-def test_plan_feed_meta_rules() -> None:
-    empty = plan_feed_meta("Feed", "UTC", set(), cal_name=None, cal_timezone=None)
-    assert empty.rename is None
-    assert empty.timezone is None
-    plan = plan_feed_meta(
-        "Feed",
-        "Europe/Amsterdam",
-        {"Taken"},
-        cal_name="Avans Rooster",
-        cal_timezone="Europe/Berlin",
-    )
-    assert plan.rename == "Avans Rooster"
-    assert plan.timezone == "Europe/Berlin"
-    assert (
-        plan_feed_meta(
-            "Feed",
-            "UTC",
-            {"Taken"},
-            cal_name="Taken",
-            cal_timezone="Not/AZone",
-        ).rename
-        is None
-    )
-    long_name = "x" * 201
-    assert (
-        plan_feed_meta(
-            "Feed", "UTC", set(), cal_name=long_name, cal_timezone=None
-        ).rename
-        is None
-    )
-
-
-def test_select_due_source_ids() -> None:
-    now = datetime(2026, 10, 8, 12, 0, tzinfo=UTC)
-    sources = [
-        SourceRecord(
-            id="ics-1",
-            kind=SourceKind.ICS,
-            name="Feed",
-            color="#f9ab00",
-            collection_path="/owner/ics-ics-1/",
-            enabled=True,
-            timezone="UTC",
-            created_at="2026-01-01T00:00:00Z",
-            updated_at="2026-01-01T00:00:00Z",
-            poll_seconds=3600,
-            ics_url="https://example.com/feed.ics",
-        ),
-        SourceRecord(
-            id="private-1",
-            kind=SourceKind.PRIVATE,
-            name="Home",
-            color="#1a73e8",
-            collection_path="/owner/private-1/",
-            enabled=True,
-            timezone="UTC",
-            created_at="2026-01-01T00:00:00Z",
-            updated_at="2026-01-01T00:00:00Z",
-        ),
-    ]
-    states = {
-        "ics-1": SyncStateRecord(
-            source_id="ics-1",
-            status=SyncStatus.OK,
-            last_success_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        ),
-        "private-1": SyncStateRecord(source_id="private-1", status=SyncStatus.NA),
-    }
-    assert select_due_source_ids(sources, states, now + timedelta(seconds=3599)) == []
-    assert select_due_source_ids(sources, states, now + timedelta(seconds=3600)) == [
-        "ics-1"
-    ]
-
-
 def _service(
     engine: Engine,
     store: FakeRadicale | None = None,
     fetcher: FakeFeedFetcher | None = None,
-) -> tuple[IcsSyncService, SourceService, FakeRadicale, FakeFeedFetcher]:
-    initialize_schema(engine)
+) -> tuple[
+    IcsSyncService,
+    SourceService,
+    FakeRadicale,
+    FakeFeedFetcher,
+    InProcessSyncCoordinator,
+]:
     fake_store = store or FakeRadicale()
     fake_feed = fetcher or FakeFeedFetcher()
     clock = FakeClock()
@@ -330,160 +190,469 @@ def _service(
         settings=settings,
         cipher=FakeCipher(),
     )
-    return sync, sources, fake_store, fake_feed
+    return sync, sources, fake_store, fake_feed, coordinator
 
 
-def test_import_idempotent_after_put_before_remember_crash(tmp_path: Path) -> None:
-    engine = make_sqlite_engine(tmp_path / "hub.sqlite")
+def test_import_preserves_fields_skips_unchanged_and_deletes_absent(
+    db_engine: Engine,
+) -> None:
+    sync, sources, store, feed, coordinator = _service(db_engine)
+    raw = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+        "BEGIN:VEVENT\r\nUID:series-1\r\nDTSTAMP:20261001T080000Z\r\n"
+        "DTSTART;TZID=Europe/Amsterdam:20261007T090015\r\n"
+        "DTEND;TZID=Europe/Amsterdam:20261007T100015\r\n"
+        "SUMMARY:Meet\r\nRRULE:FREQ=WEEKLY;BYDAY=MO\r\n"
+        "EXDATE;TZID=Europe/Amsterdam:20261014T090015\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nUID:series-1\r\nDTSTAMP:20261002T080000Z\r\n"
+        "RECURRENCE-ID;TZID=Europe/Amsterdam:20261021T090015\r\n"
+        "DTSTART;TZID=Europe/Amsterdam:20261021T110015\r\n"
+        "DTEND;TZID=Europe/Amsterdam:20261021T120015\r\n"
+        "SUMMARY:Moved\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nUID:day-1\r\nDTSTAMP:20261001T080000Z\r\n"
+        "DTSTART;VALUE=DATE:20261007\r\nSUMMARY:Away\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nUID:utc-1\r\nDTSTAMP:20261001T080000Z\r\n"
+        "DTSTART:20261007T070015Z\r\nDTEND:20261007T080015Z\r\n"
+        "SUMMARY:UTC\r\nEND:VEVENT\r\n"
+        "END:VCALENDAR\r\n"
+    )
+    parsed = parse_feed(raw, "Europe/Amsterdam")
+    created = sources.create_ics(
+        name="Feed",
+        ics_url="https://example.com/feed.ics",
+        ics_authorization_header="Bearer feed-secret",
+    )
+    assert created.collection_path == f"/owner/ics-{created.id}/"
+    local_file = created.collection_path + "local.ics"
+    store.events[local_file] = b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"
+
+    feed.result = FeedSnapshot(objects=parsed.objects, etag='"e1"', last_modified=None)
+    sync.start_sync(created.id)
+    assert coordinator.wait_for(created.id) == "ok"
+    assert feed.calls[0]["authorization"] == "Bearer feed-secret"
+
+    mappings = source_mappings(db_engine, created.id)
+    assert len(mappings) == 3
+    series_row = mapping_for(mappings, "series-1")
+    assert series_row["ical_uid"] != "series-1"
+    series_body = store.events[
+        mapped_event_path(created.collection_path, mappings, "series-1")
+    ].decode()
+    assert series_body.count("BEGIN:VEVENT") == 2
+    assert "RRULE:FREQ=WEEKLY;BYDAY=MO" in series_body
+    assert "EXDATE;TZID=Europe/Amsterdam:20261014T090015" in series_body
+    assert "RECURRENCE-ID;TZID=Europe/Amsterdam:20261021T090015" in series_body
+    assert store.events[local_file] == b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"
+
+    puts_after_first = len(put_calls(store))
+    # Second run: update series-1 only, keep day-1 unchanged, drop utc-1.
+    updated_series = _object("series-1", version="20261003T080000Z", summary="Updated")
+    feed.result = FeedSnapshot(
+        objects=(updated_series, parsed.objects[1]),
+        etag='"e2"',
+        last_modified=None,
+    )
+    sync.start_sync(created.id)
+    assert coordinator.wait_for(created.id) == "ok"
+    assert len(put_calls(store)) == puts_after_first + 1
+    after = source_mappings(db_engine, created.id)
+    assert mapping_for(after, "utc-1")["deleted_at"] is not None
+    assert (
+        mapped_event_path(created.collection_path, after, "utc-1") not in store.events
+    )
+    assert store.events[local_file] == b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"
+
+
+def test_import_idempotent_after_put_before_remember_crash(db_engine: Engine) -> None:
+    sync, sources, store, feed, _coord = _service(db_engine)
+    created = sources.create_ics(name="Feed", ics_url="https://example.com/feed.ics")
+    obj = _object("one")
+    feed.result = FeedSnapshot(objects=(obj,), etag='"e1"', last_modified=None)
+
+    ical_uid = deterministic_ical_uid(created.id, "one")
+    path = event_path(created.collection_path, ical_uid)
+    store.events[path] = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+        f"UID:{ical_uid}\r\nDTSTAMP:20261001T080000Z\r\n"
+        "DTSTART;TZID=Europe/Amsterdam:20261007T090015\r\n"
+        "DTEND;TZID=Europe/Amsterdam:20261007T100015\r\n"
+        "SUMMARY:one\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    ).encode()
+
+    result = sync.import_source(created.id)
+    assert result.save_cursor is True
+    assert len([p for p in store.events if p.startswith(created.collection_path)]) == 1
+    with SqliteUnitOfWork(db_engine).begin() as tx:
+        rows = tx.mappings.list_for_source(created.id)
+    assert len(rows) == 1
+    assert rows[0].ical_uid == ical_uid
+
+
+def test_not_modified_and_fail_safe_errors_preserve_collection_and_cursor(
+    db_engine: Engine,
+) -> None:
+    sync, sources, store, feed, coordinator = _service(db_engine)
+    created = sources.create_ics(name="Feed", ics_url="https://example.com/feed.ics")
+    feed.result = FeedSnapshot(
+        objects=(_object("one"),), etag='"e1"', last_modified=None
+    )
+    sync.start_sync(created.id)
+    assert coordinator.wait_for(created.id) == "ok"
+    before = source_state(db_engine, created.id)
+    saved = dict(store.events)
+    puts = len(put_calls(store))
+
+    feed.result = NotModified()
+    sync.start_sync(created.id)
+    assert coordinator.wait_for(created.id) == "ok"
+    assert feed.calls[-1]["cursor"] == FeedCursor(etag='"e1"', last_modified=None)
+    assert len(put_calls(store)) == puts
+    assert source_state(db_engine, created.id)["cursor"] == before["cursor"]
+
+    for code, expected_msg in (
+        ("feed_read", "sentence.feed_read"),
+        ("feed_size", "sentence.feed_size"),
+        ("feed_timeout", "sentence.feed_timeout"),
+    ):
+        feed.result = FeedFetchError(code)
+        sync.start_sync(created.id)
+        assert coordinator.wait_for(created.id) == "error"
+        failed = source_state(db_engine, created.id)
+        assert failed["last_error_message"] == expected_msg
+        assert failed["cursor"] == before["cursor"]
+        assert failed["last_success_at"] == before["last_success_at"]
+        assert store.events == saved
+
+
+def test_timeout_on_one_source_does_not_affect_other_source(db_engine: Engine) -> None:
+    sync, sources, store, feed, coordinator = _service(db_engine)
+    steady = sources.create_ics(name="Steady", ics_url="https://example.com/ok.ics")
+    slow = sources.create_ics(name="Slow", ics_url="https://example.com/slow.ics")
+    feed.by_url["https://example.com/ok.ics"] = FeedSnapshot(
+        objects=(_object("keep"),), etag='"ok"', last_modified=None
+    )
+    feed.by_url["https://example.com/slow.ics"] = FeedFetchError("feed_timeout")
+
+    sync.start_sync(steady.id)
+    assert coordinator.wait_for(steady.id) == "ok"
+    before = source_state(db_engine, steady.id)
+
+    sync.start_sync(slow.id)
+    assert coordinator.wait_for(slow.id) == "error"
+    assert source_state(db_engine, slow.id)["last_error_message"] == (
+        "sentence.feed_timeout"
+    )
+    assert source_mappings(db_engine, slow.id) == []
+    assert source_state(db_engine, steady.id)["status"] == "ok"
+    assert (
+        source_state(db_engine, steady.id)["last_success_at"]
+        == (before["last_success_at"])
+    )
+    assert len(store.events) == 1
+
+
+def test_partial_write_failure_keeps_saved_events_and_cursor_until_retry(
+    db_engine: Engine,
+) -> None:
+    sync, sources, store, feed, coordinator = _service(db_engine)
+    created = sources.create_ics(name="Feed", ics_url="https://example.com/feed.ics")
+    feed.result = FeedSnapshot(
+        objects=(_object("one"), _object("two")), etag='"e1"', last_modified=None
+    )
+    store.fail_after = 1
+    sync.start_sync(created.id)
+    assert coordinator.wait_for(created.id) == "error"
+    failed = source_state(db_engine, created.id)
+    assert failed["last_error_message"] == SAVE_MESSAGE
+    assert failed["cursor"] is None
+    assert len(store.events) == 1
+    assert len(source_mappings(db_engine, created.id)) == 1
+
+    store.fail_after = None
+    sync.start_sync(created.id)
+    assert coordinator.wait_for(created.id) == "ok"
+    assert len(store.events) == 2
+    assert source_state(db_engine, created.id)["cursor"] is not None
+
+
+def test_stopped_radicale_and_failed_etag_retry_record_clean_errors(
+    db_engine: Engine, caplog
+) -> None:
+    sync, sources, store, feed, coordinator = _service(db_engine)
+    created = sources.create_ics(name="Feed", ics_url="https://example.com/feed.ics")
+    feed.result = FeedSnapshot(
+        objects=(_object("keep"),), etag='"e1"', last_modified=None
+    )
+    sync.start_sync(created.id)
+    assert coordinator.wait_for(created.id) == "ok"
+    before = source_state(db_engine, created.id)
+
+    # Stopped Radicale -> SAVE_MESSAGE, no HTTP status code, no traceback.
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    closed_port = probe.getsockname()[1]
+    probe.close()
+    down = RadicaleCalendarStore(f"http://127.0.0.1:{closed_port}", "hub", "secret")
+    sync.rebind_store(down)
+    feed.result = FeedSnapshot(
+        objects=(_object("keep"), _object("next")), etag='"e2"', last_modified=None
+    )
+    with caplog.at_level(logging.INFO, logger="app"):
+        sync.start_sync(created.id)
+        assert coordinator.wait_for(created.id) == "error"
+    down.close()
+    failed = source_state(db_engine, created.id)
+    assert failed["last_error_message"] == SAVE_MESSAGE
+    assert failed["cursor"] == before["cursor"]
+    assert "radicale_error method=PROPFIND status=none" in caplog.text
+    assert re.search(r"status=\d{3}", caplog.text) is None
+    assert "Traceback" not in caplog.text
+
+    # Real RadicaleCalendarStore hitting 412 then 500 on second write keeps first write.
+    stored_events = dict(store.events)
+    state = {"puts": 0, "retried": False, "deletes": []}
+
+    class _FlakyRadicale(BaseHTTPRequestHandler):
+        def do_PROPFIND(self) -> None:
+            self._drain()
+            rows = "".join(
+                f"<D:response><D:href>{p}</D:href></D:response>" for p in stored_events
+            )
+            body = (
+                "<?xml version='1.0' encoding='utf-8'?>"
+                f"<D:multistatus xmlns:D='DAV:'>{rows}</D:multistatus>"
+            ).encode()
+            self.send_response(207)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            body = stored_events.get(self.path)
+            if body is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("ETag", '"v1"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_PUT(self) -> None:
+            payload = self._drain()
+            if state["puts"] >= 1:
+                if not state["retried"]:
+                    state["retried"] = True
+                    self.send_response(412)
+                    self.end_headers()
+                    return
+                self.send_response(500)
+                self.end_headers()
+                return
+            state["puts"] += 1
+            stored_events[self.path] = payload
+            self.send_response(204)
+            self.end_headers()
+
+        def do_DELETE(self) -> None:
+            self._drain()
+            state["deletes"].append(self.path)
+            self.send_response(204)
+            self.end_headers()
+
+        def _drain(self) -> bytes:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            return self.rfile.read(length) if length else b""
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FlakyRadicale)
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    ).start()
+    real_store = RadicaleCalendarStore(
+        f"http://127.0.0.1:{server.server_address[1]}", "hub", "secret"
+    )
     try:
-        sync, sources, store, feed = _service(engine)
-        created = sources.create_ics(
-            name="Feed",
-            ics_url="https://example.com/feed.ics",
-            ics_allow_http=False,
-        )
-        obj = _object("one")
+        sync.rebind_store(real_store)
         feed.result = FeedSnapshot(
-            objects=(obj,),
-            etag='"e1"',
+            objects=(_object("added"), _object("blocked")),
+            etag='"e3"',
             last_modified=None,
         )
-        # Simulate crash after PUT: write event with deterministic uid, no mapping.
-        ical_uid = deterministic_ical_uid(created.id, "one")
-        path = event_path(created.collection_path, ical_uid)
-        body = (
-            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
-            f"UID:{ical_uid}\r\nDTSTAMP:20261001T080000Z\r\n"
-            "DTSTART;TZID=Europe/Amsterdam:20261007T090015\r\n"
-            "DTEND;TZID=Europe/Amsterdam:20261007T100015\r\n"
-            "SUMMARY:one\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
-        ).encode()
-        store.events[path] = body
-        result = sync.import_source(created.id)
-        assert result.save_cursor is True
-        assert (
-            len([p for p in store.events if p.startswith(created.collection_path)]) == 1
-        )
-        with SqliteUnitOfWork(engine).begin() as tx:
-            rows = tx.mappings.list_for_source(created.id)
-        assert len(rows) == 1
-        assert rows[0].ical_uid == ical_uid
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="app"):
+            sync.start_sync(created.id)
+            assert coordinator.wait_for(created.id) == "error"
+        rows = {
+            row["external_id"]: row for row in source_mappings(db_engine, created.id)
+        }
+        assert "added" in rows
+        assert "blocked" not in rows
+        assert state["deletes"] == []
+        assert source_state(db_engine, created.id)["cursor"] == before["cursor"]
+        assert "radicale_error method=PUT status=500" in caplog.text
+        assert "Traceback" not in caplog.text
     finally:
-        engine.dispose()
+        real_store.close()
+        server.shutdown()
+        server.server_close()
 
 
-def test_fail_safe_fetch_error_leaves_collection(tmp_path: Path) -> None:
-    engine = make_sqlite_engine(tmp_path / "hub.sqlite")
+def test_capacity_cutoff_keeps_partial_writes_and_allows_subsequent_edits(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.domain.ics_sync.MAX_EVENTS", 2)
+    sync, sources, store, feed, coordinator = _service(db_engine)
+    created = sources.create_ics(name="Feed", ics_url="https://example.com/feed.ics")
+    feed.result = FeedSnapshot(
+        objects=(_object("one"), _object("two"), _object("three")),
+        etag='"e1"',
+        last_modified=None,
+    )
+    sync.start_sync(created.id)
+    assert coordinator.wait_for(created.id) == "error"
+    assert source_state(db_engine, created.id)["last_error_message"] == CAPACITY_MESSAGE
+    assert len(store.events) == 2
+
+    # Updating an existing event at capacity succeeds without exceeding cap.
+    feed.result = FeedSnapshot(
+        objects=(_object("one", version="20261002T080000Z"), _object("two")),
+        etag='"e2"',
+        last_modified=None,
+    )
+    sync.start_sync(created.id)
+    assert coordinator.wait_for(created.id) == "ok"
+    assert len(store.events) == 2
+    assert source_state(db_engine, created.id)["cursor"] is not None
+
+
+def test_messy_uid_metadata_update_and_url_change_clears_cursor(
+    db_engine: Engine,
+) -> None:
+    sync, sources, store, feed, coordinator = _service(db_engine)
+    created = sources.create_ics(
+        name="Feed", ics_url="https://example.com/feed.ics", poll_seconds=60
+    )
+    messy = "Ical2026-10-14T10:00:00ICT3.1 Onderzoeksplanning@rooster.avans.one"
+    feed.result = FeedSnapshot(
+        objects=(_object(messy),),
+        etag='"e1"',
+        last_modified=None,
+        cal_name="Avans Rooster",
+        cal_timezone="Europe/Berlin",
+    )
+    sync.start_sync(created.id)
+    assert coordinator.wait_for(created.id) == "ok"
+
+    detail = sources.get_source(created.id)
+    assert detail is not None
+    assert detail.name == "Avans Rooster"
+    assert detail.timezone == "Europe/Berlin"
+    assert (
+        "proppatch",
+        created.collection_path,
+        "Avans Rooster",
+        "#f9ab00",
+    ) in store.calls
+    rows = source_mappings(db_engine, created.id)
+    assert rows[0]["external_id"] == messy
+    assert " " not in rows[0]["ical_uid"]
+    assert ":" not in rows[0]["ical_uid"]
+
+    # Updating URL resets cursor so next fetch does not send stale ETag.
+    sources.update_ics(created.id, ics_url="https://example.com/other.ics")
+    assert source_state(db_engine, created.id)["cursor"] is None
+    sync.start_sync(created.id)
+    assert coordinator.wait_for(created.id) == "ok"
+    assert feed.calls[-1]["url"] == "https://example.com/other.ics"
+    assert feed.calls[-1]["cursor"] is None
+
+
+def test_parallel_write_and_shutdown_respect_stop(db_engine: Engine) -> None:
+    sync, sources, store, feed, coordinator = _service(db_engine)
+    created = sources.create_ics(name="Feed", ics_url="https://example.com/feed.ics")
+    objects = tuple(_object(f"e{number}") for number in range(40))
+    feed.result = FeedSnapshot(objects=objects, etag='"e1"', last_modified=None)
+    gate = threading.Event()
+    store.block_put = gate
+    box: dict = {}
+
+    def run() -> None:
+        try:
+            box["result"] = sync.import_source(created.id)
+        except Exception as exc:  # noqa: BLE001
+            box["error"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
     try:
-        sync, sources, store, feed = _service(engine)
-        created = sources.create_ics(
-            name="Feed",
-            ics_url="https://example.com/feed.ics",
-        )
-        feed.result = FeedSnapshot(
-            objects=(_object("one"),),
-            etag='"e1"',
-            last_modified=None,
-        )
-        sync.import_source(created.id)
-        before = dict(store.events)
-        feed.result = FeedFetchError("feed_read")
-        with pytest.raises(FeedFetchError):
-            sync.import_source(created.id)
-        assert store.events == before
-    finally:
-        engine.dispose()
-
-
-def test_capacity_cutoff_keeps_partial_writes(tmp_path: Path, monkeypatch) -> None:
-    engine = make_sqlite_engine(tmp_path / "hub.sqlite")
-    try:
-        monkeypatch.setattr("app.domain.ics_sync.MAX_EVENTS", 2)
-        sync, sources, store, feed = _service(engine)
-        created = sources.create_ics(
-            name="Feed",
-            ics_url="https://example.com/feed.ics",
-        )
-        feed.result = FeedSnapshot(
-            objects=(_object("one"), _object("two"), _object("three")),
-            etag='"e1"',
-            last_modified=None,
-        )
-        with pytest.raises(CapacityError) as raised:
-            sync.import_source(created.id)
-        assert raised.value.code == "max_events"
-        assert raised.value.stats is not None
-        assert raised.value.stats.upserted == 2
-        assert len(store.events) == 2
-        with SqliteUnitOfWork(engine).begin() as tx:
-            assert len(tx.mappings.list_live(created.id)) == 2
-    finally:
-        engine.dispose()
-
-
-def test_parallel_write_respects_stop(tmp_path: Path) -> None:
-    engine = make_sqlite_engine(tmp_path / "hub.sqlite")
-    try:
-        sync, sources, store, feed = _service(engine)
-        created = sources.create_ics(
-            name="Feed",
-            ics_url="https://example.com/feed.ics",
-        )
-        objects = tuple(_object(f"e{number}") for number in range(40))
-        feed.result = FeedSnapshot(objects=objects, etag='"e1"', last_modified=None)
-        gate = threading.Event()
-        store.block_put = gate
-        box: dict = {}
-
-        def run() -> None:
-            try:
-                box["result"] = sync.import_source(created.id)
-            except Exception as exc:  # noqa: BLE001
-                box["error"] = exc
-
-        thread = threading.Thread(target=run)
-        thread.start()
         assert store.put_started.wait(2)
-        sync._coordinator.stop_all(timeout=0.05)
+        coordinator.stop_all(timeout=0.05)
         gate.set()
         thread.join(5)
-        assert "error" in box
-        assert isinstance(box["error"], SyncStoppedError)
-        with SqliteUnitOfWork(engine).begin() as tx:
-            assert tx.sources.get(created.id) is not None
     finally:
-        if store.block_put is not None:
-            store.block_put.set()
-        engine.dispose()
+        gate.set()
+    assert isinstance(box.get("error"), SyncStoppedError)
 
-
-def test_start_sync_rejects_private_and_tick_starts_due(tmp_path: Path) -> None:
-    engine = make_sqlite_engine(tmp_path / "hub.sqlite")
+    # Blocked background sync during shutdown is marked PROCESS_STOPPED.
+    coordinator.arm()
+    store.block_put = None
+    feed.hold = threading.Event()
     try:
-        sync, sources, _store, feed = _service(engine)
-        private = sources.create_private(name="Home")
-        with pytest.raises(ValidationError) as raised:
-            sync.start_sync(private.id)
-        assert raised.value.code == "sync_not_supported"
-        with SqliteUnitOfWork(engine).begin() as tx:
-            assert tx.mappings.list_for_source(private.id) == []
-
-        ics = sources.create_ics(
-            name="Feed",
-            ics_url="https://example.com/feed.ics",
-            poll_seconds=60,
-        )
-        feed.result = FeedSnapshot(
-            objects=(_object("one"),),
-            etag='"e1"',
-            last_modified=None,
-        )
-        started = sync.tick(datetime(2026, 1, 1, 0, 2, tzinfo=UTC))
-        assert ics.id in started
-        assert sync._coordinator.wait_for(ics.id, timeout=2) == "ok"
+        sync.start_sync(created.id)
+        assert feed.fetch_started.wait(2)
+        coordinator.stop_all(timeout=0.05)
+        stopped = source_state(db_engine, created.id)
+        assert stopped["status"] == "error"
+        assert stopped["last_error_message"] == PROCESS_STOPPED
+        feed.hold.set()
+        assert coordinator.wait_for(created.id) == "error"
     finally:
-        engine.dispose()
+        feed.hold.set()
 
 
-def test_event_path_quotes_uid() -> None:
-    assert event_path("/owner/ics-1/", "abc-123") == "/owner/ics-1/abc-123.ics"
+def test_start_sync_rejects_private_disabled_busy_and_tick_runs_due(
+    db_engine: Engine,
+) -> None:
+    sync, sources, _store, feed, coordinator = _service(db_engine)
+    private = sources.create_private(name="Home")
+    with pytest.raises(ValidationError) as private_exc:
+        sync.start_sync(private.id)
+    assert private_exc.value.code == "sync_not_supported"
+
+    ics = sources.create_ics(
+        name="Feed",
+        ics_url="https://example.com/feed.ics",
+        poll_seconds=60,
+        enabled=False,
+    )
+    with pytest.raises(ValidationError) as disabled_exc:
+        sync.start_sync(ics.id)
+    assert disabled_exc.value.code == "sync_disabled"
+
+    sources.set_enabled(ics.id, enabled=True)
+    feed.result = FeedSnapshot(
+        objects=(_object("one"),), etag='"e1"', last_modified=None
+    )
+    feed.hold = threading.Event()
+    try:
+        sync.start_sync(ics.id)
+        assert feed.fetch_started.wait(2)
+        with pytest.raises(SyncBusyError):
+            sync.start_sync(ics.id)
+    finally:
+        feed.hold.set()
+    assert coordinator.wait_for(ics.id, timeout=2) == "ok"
+
+    feed.hold = None
+    started = sync.tick(datetime(2026, 1, 1, 0, 2, tzinfo=UTC))
+    assert ics.id in started
+    assert coordinator.wait_for(ics.id, timeout=2) == "ok"
+    assert sync.due_source_ids(datetime(2026, 1, 1, 0, 0, 30, tzinfo=UTC)) == []
+    assert sync.due_source_ids(datetime(2026, 1, 1, 0, 1, 0, tzinfo=UTC)) == [ics.id]
+    assert sync.due_source_ids(
+        datetime(2026, 1, 1, 0, 0, tzinfo=UTC) + timedelta(minutes=2)
+    ) == [ics.id]

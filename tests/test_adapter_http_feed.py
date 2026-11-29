@@ -1,4 +1,4 @@
-"""Layer-2 tests for ICS feed fetcher SSRF and redirect auth policy."""
+"""Layer-2 tests for ICS feed fetcher: SSRF, redirect auth policy, size, timeout."""
 
 from __future__ import annotations
 
@@ -8,34 +8,34 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from app.adapters.http_feed.fetcher import HttpFeedFetcher
-from app.adapters.http_feed.ssrf import is_blocked_ip, same_origin_for_auth
 from app.domain.errors import FeedFetchError
 from app.domain.types import FeedCursor, NotModified
 
-
-def test_blocked_ip_ranges() -> None:
-    assert is_blocked_ip("127.0.0.1")
-    assert is_blocked_ip("10.0.0.1")
-    assert is_blocked_ip("192.168.1.1")
-    assert is_blocked_ip("169.254.169.254")
-    assert is_blocked_ip("100.64.1.1")
-    assert is_blocked_ip("::1")
-    assert is_blocked_ip("::ffff:127.0.0.1")
-    assert not is_blocked_ip("8.8.8.8")
+_VALID_ICS = (
+    b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+    b"BEGIN:VEVENT\r\nUID:one\r\nDTSTAMP:20260101T000000Z\r\n"
+    b"DTSTART:20260102T100000Z\r\nSUMMARY:Hi\r\n"
+    b"END:VEVENT\r\nEND:VCALENDAR\r\n"
+)
 
 
-def test_same_origin_strips_on_port_change() -> None:
-    assert same_origin_for_auth("https://feed.example/a", "https://feed.example/b")
-    assert not same_origin_for_auth(
-        "https://feed.example/a", "https://feed.example:8443/b"
+def _feed_server(handler_cls) -> tuple[ThreadingHTTPServer, int]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
     )
-    assert not same_origin_for_auth("https://feed.example/a", "http://feed.example/a")
-    assert not same_origin_for_auth("https://feed.example/a", "https://other.example/a")
+    thread.start()
+    return server, server.server_address[1]
 
 
-def test_fetcher_rejects_blocked_resolved_ip() -> None:
+def _stop_server(server: ThreadingHTTPServer) -> None:
+    server.shutdown()
+    server.server_close()
+
+
+def test_fetcher_rejects_blocked_ip_and_crlf_auth() -> None:
     fetcher = HttpFeedFetcher(resolver=lambda _host: ["127.0.0.1"])
-    with pytest.raises(FeedFetchError):
+    with pytest.raises(FeedFetchError) as exc:
         fetcher.fetch(
             "https://evil.example/feed.ics",
             allow_http=False,
@@ -43,46 +43,121 @@ def test_fetcher_rejects_blocked_resolved_ip() -> None:
             cursor=None,
             source_timezone="UTC",
         )
+    assert exc.value.args[0] == "feed_fetch"
+
+    with pytest.raises(FeedFetchError):
+        fetcher.fetch(
+            "https://ok.example/feed.ics",
+            allow_http=False,
+            authorization="Bearer bad\r\nX-Inject: 1",
+            cursor=None,
+            source_timezone="UTC",
+        )
 
 
-def _feed_server(handler_cls) -> tuple[ThreadingHTTPServer, int]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server, server.server_address[1]
+def test_fetcher_rejects_redirect_to_blocked_ip_and_scheme_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.client
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        location = "http://metadata.example/latest"
+
+        def do_GET(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", RedirectHandler.location)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server, port = _feed_server(RedirectHandler)
+    try:
+        # Hop 1 resolves to a public IP (routed to local server); hop 2 redirects
+        # to a host resolving to AWS metadata IP -> SSRF check blocks hop 2.
+        connected: list[str] = []
+
+        def _fake_open(
+            scheme: str, address: str, _port: int, timeout: float, server_hostname: str
+        ) -> http.client.HTTPConnection:
+            connected.append(address)
+            return http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+
+        monkeypatch.setattr(
+            "app.adapters.http_feed.fetcher._open_connection", _fake_open
+        )
+
+        def _resolve(host: str) -> list[str]:
+            if host == "public.example":
+                return ["93.184.216.34"]
+            return ["169.254.169.254"]
+
+        fetcher = HttpFeedFetcher(resolver=_resolve)
+        with pytest.raises(FeedFetchError) as ssrf_exc:
+            fetcher.fetch(
+                f"http://public.example:{port}/start",
+                allow_http=True,
+                authorization=None,
+                cursor=None,
+                source_timezone="UTC",
+            )
+        assert ssrf_exc.value.args[0] == "feed_fetch"
+        assert connected == ["93.184.216.34"]
+
+        # Scheme change on redirect (http -> https) is rejected.
+        RedirectHandler.location = f"https://other.example:{port}/cal.ics"
+        local = HttpFeedFetcher(host_addresses=lambda _host: ["127.0.0.1"])
+        with pytest.raises(FeedFetchError) as scheme_exc:
+            local.fetch(
+                f"http://feeds.example:{port}/start",
+                allow_http=True,
+                authorization=None,
+                cursor=None,
+                source_timezone="UTC",
+            )
+        assert scheme_exc.value.args[0] == "feed_fetch"
+
+        # Redirect loop (>5 hops) is rejected.
+        RedirectHandler.location = f"http://feeds.example:{port}/loop"
+        with pytest.raises(FeedFetchError) as loop_exc:
+            local.fetch(
+                f"http://feeds.example:{port}/loop",
+                allow_http=True,
+                authorization=None,
+                cursor=None,
+                source_timezone="UTC",
+            )
+        assert loop_exc.value.args[0] == "feed_fetch"
+    finally:
+        _stop_server(server)
 
 
-def test_fetcher_strips_authorization_when_port_changes() -> None:
+def test_fetcher_strips_authorization_on_port_or_host_change() -> None:
     seen: list[str | None] = []
-    ports: dict[str, int] = {}
+    target_url: list[str] = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             seen.append(self.headers.get("Authorization"))
             if self.path.startswith("/start"):
-                other = ports["other"]
                 self.send_response(302)
-                self.send_header("Location", f"http://feeds.example:{other}/next")
+                self.send_header("Location", target_url[0])
                 self.end_headers()
                 return
-            body = (
-                b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
-                b"BEGIN:VEVENT\r\nUID:one\r\nDTSTAMP:20260101T000000Z\r\n"
-                b"DTSTART:20260102T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
-            )
             self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(_VALID_ICS)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(_VALID_ICS)
 
         def log_message(self, format: str, *args: object) -> None:
             return
 
     first, port_a = _feed_server(Handler)
     second, port_b = _feed_server(Handler)
-    ports["other"] = port_b
     try:
         fetcher = HttpFeedFetcher(host_addresses=lambda _host: ["127.0.0.1"])
+
+        target_url[:] = [f"http://feeds.example:{port_b}/next"]
         result = fetcher.fetch(
             f"http://feeds.example:{port_a}/start",
             allow_http=True,
@@ -92,28 +167,39 @@ def test_fetcher_strips_authorization_when_port_changes() -> None:
             timeout=2,
         )
         assert not isinstance(result, NotModified)
-        assert seen[0] == "Bearer secret"
-        assert seen[1] is None
+        assert seen == ["Bearer secret", None]
+
+        seen.clear()
+        target_url[:] = [f"http://other.example:{port_a}/next"]
+        result2 = fetcher.fetch(
+            f"http://feeds.example:{port_a}/start",
+            allow_http=True,
+            authorization="Bearer secret",
+            cursor=None,
+            source_timezone="UTC",
+            timeout=2,
+        )
+        assert not isinstance(result2, NotModified)
+        assert seen == ["Bearer secret", None]
     finally:
-        first.shutdown()
-        first.server_close()
-        second.shutdown()
-        second.server_close()
+        _stop_server(first)
+        _stop_server(second)
 
 
-def test_fetcher_success_and_not_modified() -> None:
+def test_fetcher_success_not_modified_bad_parse_and_http_error() -> None:
+    mode = {"value": "ok"}
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            if self.headers.get("If-None-Match") == '"e1"':
+            if self.headers.get("If-None-Match") == '"e1"' and mode["value"] == "ok":
                 self.send_response(304)
                 self.end_headers()
                 return
-            body = (
-                b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
-                b"BEGIN:VEVENT\r\nUID:one\r\nDTSTAMP:20260101T000000Z\r\n"
-                b"DTSTART:20260102T100000Z\r\nSUMMARY:Hi\r\n"
-                b"END:VEVENT\r\nEND:VCALENDAR\r\n"
-            )
+            if mode["value"] == "error":
+                self.send_response(502)
+                self.end_headers()
+                return
+            body = _VALID_ICS if mode["value"] == "ok" else b"not a calendar"
             self.send_response(200)
             self.send_header("ETag", '"e1"')
             self.send_header("Content-Length", str(len(body)))
@@ -126,35 +212,72 @@ def test_fetcher_success_and_not_modified() -> None:
     server, port = _feed_server(Handler)
     try:
         fetcher = HttpFeedFetcher(host_addresses=lambda _host: ["127.0.0.1"])
+        url = f"http://feeds.example:{port}/cal.ics"
         snap = fetcher.fetch(
-            f"http://feeds.example:{port}/cal.ics",
-            allow_http=True,
-            authorization=None,
-            cursor=None,
-            source_timezone="UTC",
+            url, allow_http=True, authorization=None, cursor=None, source_timezone="UTC"
         )
         assert not isinstance(snap, NotModified)
         assert len(snap.objects) == 1
         assert snap.etag == '"e1"'
+
         again = fetcher.fetch(
-            f"http://feeds.example:{port}/cal.ics",
+            url,
             allow_http=True,
             authorization=None,
             cursor=FeedCursor(etag='"e1"', last_modified=None),
             source_timezone="UTC",
         )
         assert isinstance(again, NotModified)
+
+        mode["value"] = "bad"
+        with pytest.raises(FeedFetchError) as bad_exc:
+            fetcher.fetch(
+                url,
+                allow_http=True,
+                authorization=None,
+                cursor=None,
+                source_timezone="UTC",
+            )
+        assert bad_exc.value.args[0] == "feed_read"
+
+        mode["value"] = "error"
+        with pytest.raises(FeedFetchError) as err_exc:
+            fetcher.fetch(
+                url,
+                allow_http=True,
+                authorization=None,
+                cursor=None,
+                source_timezone="UTC",
+            )
+        assert err_exc.value.args[0] == "feed_fetch"
     finally:
-        server.shutdown()
-        server.server_close()
+        _stop_server(server)
 
 
-def test_fetcher_enforces_size_without_content_length() -> None:
+def test_fetcher_enforces_streaming_declared_size_and_timeout() -> None:
+    hold = threading.Event()
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"x" * 100)
+            if self.path == "/stream":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"x" * 100)
+                return
+            if self.path == "/declared":
+                self.send_response(200)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b"x" * 10)
+                return
+            hold.wait(2)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(_VALID_ICS)))
+                self.end_headers()
+                self.wfile.write(_VALID_ICS)
+            except OSError:
+                return
 
         def log_message(self, format: str, *args: object) -> None:
             return
@@ -164,15 +287,27 @@ def test_fetcher_enforces_size_without_content_length() -> None:
         fetcher = HttpFeedFetcher(
             host_addresses=lambda _host: ["127.0.0.1"], max_bytes=50
         )
-        with pytest.raises(FeedFetchError) as exc:
+        for path in ("/stream", "/declared"):
+            with pytest.raises(FeedFetchError) as size_exc:
+                fetcher.fetch(
+                    f"http://feeds.example:{port}{path}",
+                    allow_http=True,
+                    authorization=None,
+                    cursor=None,
+                    source_timezone="UTC",
+                )
+            assert size_exc.value.args[0] == "feed_size"
+
+        with pytest.raises(FeedFetchError) as timeout_exc:
             fetcher.fetch(
-                f"http://feeds.example:{port}/big.ics",
+                f"http://feeds.example:{port}/slow",
                 allow_http=True,
                 authorization=None,
                 cursor=None,
                 source_timezone="UTC",
+                timeout=0.1,
             )
-        assert exc.value.args[0] == "feed_size"
+        assert timeout_exc.value.args[0] == "feed_timeout"
     finally:
-        server.shutdown()
-        server.server_close()
+        hold.set()
+        _stop_server(server)

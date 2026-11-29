@@ -1,16 +1,27 @@
-"""Layer-2 tests for the injectable sync coordinator."""
+"""Layer-2 tests for the injectable sync coordinator and scheduler."""
 
 from __future__ import annotations
 
+import asyncio
 import threading
-from pathlib import Path
 
 import pytest
 
-from app.adapters.sqlite import SqliteUnitOfWork, initialize_schema, make_sqlite_engine
-from app.adapters.sync import InProcessSyncCoordinator
+from app.adapters.sqlite import SqliteUnitOfWork
+from app.adapters.sync import InProcessSyncCoordinator, Scheduler
+from app.adapters.sync.coordinator import (
+    CAPACITY_MESSAGE,
+    PROCESS_STOPPED,
+    SAVE_MESSAGE,
+)
 from app.adapters.system import SystemClock
-from app.domain.errors import SyncBusyError
+from app.domain.errors import (
+    CalendarStoreError,
+    CapacityError,
+    FeedFetchError,
+    SyncBusyError,
+    SyncStoppedError,
+)
 from app.domain.types import (
     RunStats,
     SourceKind,
@@ -20,82 +31,147 @@ from app.domain.types import (
 )
 
 
-def _seed(engine) -> None:
+def _seed(engine, source_id: str = "src-1", kind: SourceKind = SourceKind.ICS) -> None:
     uow = SqliteUnitOfWork(engine)
+    status = SyncStatus.NA if kind is SourceKind.PRIVATE else SyncStatus.IDLE
     with uow.begin() as tx:
         tx.sources.add(
             SourceRecord(
-                id="src-1",
-                kind=SourceKind.ICS,
-                name="Feed",
+                id=source_id,
+                kind=kind,
+                name=f"Feed {source_id}",
                 color="#1a73e8",
-                collection_path="/owner/ics-src-1/",
+                collection_path=f"/owner/{source_id}/",
                 enabled=True,
                 timezone="UTC",
                 created_at="2026-01-01T00:00:00Z",
                 updated_at="2026-01-01T00:00:00Z",
-                poll_seconds=60,
-                ics_url="https://example.com/feed.ics",
+                poll_seconds=60 if kind is SourceKind.ICS else None,
+                ics_url="https://example.com/feed.ics"
+                if kind is SourceKind.ICS
+                else None,
             )
         )
-        tx.sync_states.add(SyncStateRecord(source_id="src-1", status=SyncStatus.IDLE))
+        tx.sync_states.add(SyncStateRecord(source_id=source_id, status=status))
 
 
-def test_acquire_excludes_second_nonblocking_caller(tmp_path: Path) -> None:
-    engine = make_sqlite_engine(tmp_path / "hub.sqlite")
-    try:
-        initialize_schema(engine)
-        _seed(engine)
-        coordinator = InProcessSyncCoordinator(engine=engine, clock=SystemClock())
-        with coordinator.acquire("src-1"):
-            with pytest.raises(SyncBusyError):
-                with coordinator.acquire("src-1", wait=False):
-                    pass
-    finally:
-        engine.dispose()
+def test_acquire_and_background_share_per_source_lock(db_engine) -> None:
+    _seed(db_engine)
+    coordinator = InProcessSyncCoordinator(engine=db_engine, clock=SystemClock())
+
+    with coordinator.acquire("src-1"):
+        with pytest.raises(SyncBusyError):
+            with coordinator.acquire("src-1", wait=False):
+                pass
+        with pytest.raises(SyncBusyError):
+            coordinator.start_background(
+                "src-1", actor="scheduler", work=lambda: RunStats()
+            )
+
+    # Background work holds the same lock that MCP writes acquire.
+    started = threading.Event()
+    release = threading.Event()
+    writer_entered = threading.Event()
+
+    def bg_work() -> RunStats:
+        started.set()
+        release.wait(2)
+        return RunStats(seen=1)
+
+    coordinator.start_background("src-1", actor="scheduler", work=bg_work)
+    assert started.wait(2)
+    writer = threading.Thread(
+        target=lambda: _hold_acquire(coordinator, "src-1", writer_entered)
+    )
+    writer.start()
+    assert not writer_entered.wait(0.05)
+    release.set()
+    assert writer_entered.wait(2)
+    writer.join(2)
+    assert coordinator.wait_for("src-1", timeout=2) == "ok"
 
 
-def test_run_marks_ok_and_returns_stats(tmp_path: Path) -> None:
-    engine = make_sqlite_engine(tmp_path / "hub.sqlite")
-    try:
-        initialize_schema(engine)
-        _seed(engine)
-        coordinator = InProcessSyncCoordinator(engine=engine, clock=SystemClock())
-
-        def work() -> RunStats:
-            return RunStats(seen=3, upserted=2, deleted=1)
-
-        stats = coordinator.run("src-1", actor="scheduler", work=work)
-        assert stats.upserted == 2
-        assert coordinator.wait_for("src-1", timeout=1) == "ok"
-    finally:
-        engine.dispose()
+def _hold_acquire(
+    coordinator: InProcessSyncCoordinator, source_id: str, flag: threading.Event
+) -> None:
+    with coordinator.acquire(source_id):
+        flag.set()
 
 
-def test_stop_all_signals_background_work(tmp_path: Path) -> None:
-    engine = make_sqlite_engine(tmp_path / "hub.sqlite")
-    try:
-        initialize_schema(engine)
-        _seed(engine)
-        coordinator = InProcessSyncCoordinator(engine=engine, clock=SystemClock())
-        started = threading.Event()
-        release = threading.Event()
+def test_run_records_ok_and_error_mappings(db_engine) -> None:
+    _seed(db_engine)
+    coordinator = InProcessSyncCoordinator(engine=db_engine, clock=SystemClock())
 
-        def work() -> RunStats:
-            started.set()
-            release.wait(2)
-            if coordinator.is_stopping():
-                return RunStats()
-            return RunStats(seen=1)
+    stats = coordinator.run(
+        "src-1", actor="scheduler", work=lambda: RunStats(seen=3, upserted=2, deleted=1)
+    )
+    assert stats.upserted == 2
+    assert coordinator.wait_for("src-1", timeout=1) == "ok"
 
-        coordinator.start_background("src-1", actor="scheduler", work=work)
-        assert started.wait(2)
-        coordinator.stop_all(timeout=1)
-        release.set()
-        status = coordinator.wait_for("src-1", timeout=2)
-        assert status in {"error", "ok"}
-        assert coordinator.is_stopping() is True
-        coordinator.arm()
-        assert coordinator.is_stopping() is False
-    finally:
-        engine.dispose()
+    cases = [
+        (CapacityError("over"), CAPACITY_MESSAGE),
+        (CalendarStoreError("boom"), SAVE_MESSAGE),
+        (FeedFetchError("feed_timeout"), "sentence.feed_timeout"),
+        (SyncStoppedError("stopped"), PROCESS_STOPPED),
+    ]
+    uow = SqliteUnitOfWork(db_engine)
+    for exc, expected in cases:
+
+        def _raise(error: Exception = exc) -> RunStats:
+            raise error
+
+        with pytest.raises(type(exc)):
+            coordinator.run("src-1", actor="owner", work=_raise)
+        with uow.begin() as tx:
+            state = tx.sync_states.get("src-1")
+            assert state is not None
+            assert state.status is SyncStatus.ERROR
+            assert state.last_error_message == expected
+
+
+def test_stop_all_signals_background_work(db_engine) -> None:
+    _seed(db_engine)
+    coordinator = InProcessSyncCoordinator(engine=db_engine, clock=SystemClock())
+    started = threading.Event()
+    release = threading.Event()
+
+    def work() -> RunStats:
+        started.set()
+        release.wait(2)
+        if coordinator.is_stopping():
+            return RunStats()
+        return RunStats(seen=1)
+
+    coordinator.start_background("src-1", actor="scheduler", work=work)
+    assert started.wait(2)
+    coordinator.stop_all(timeout=0.05)
+    release.set()
+    status = coordinator.wait_for("src-1", timeout=2)
+    assert status == "error"
+    assert coordinator.is_stopping() is True
+    coordinator.arm()
+    assert coordinator.is_stopping() is False
+
+
+def test_scheduler_tick_pause_and_shutdown(db_engine) -> None:
+    _seed(db_engine)
+    coordinator = InProcessSyncCoordinator(engine=db_engine, clock=SystemClock())
+    ticks: list[object] = []
+
+    class _Driver:
+        def tick(self, now=None) -> list[str]:
+            ticks.append(now)
+            return ["src-1"]
+
+    scheduler = Scheduler(driver=_Driver(), coordinator=coordinator, interval=60.0)
+    assert scheduler.tick() == ["src-1"]
+    assert len(ticks) == 1
+
+    async def _run_lifecycle() -> None:
+        scheduler.start()
+        scheduler.pause()
+        await scheduler.shutdown()
+
+    asyncio.run(_run_lifecycle())
+    assert coordinator.is_stopping() is True
+    assert Scheduler().tick() == []

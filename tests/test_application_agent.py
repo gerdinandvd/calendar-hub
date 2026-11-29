@@ -209,7 +209,9 @@ def test_list_and_search_use_report_with_zero_sqlite_writes(tmp_path: Path) -> N
         )
         assert len(listed["events"]) == 1
         event_id = listed["events"][0]["id"]
-        assert any(call[0] == "query" for call in store.calls)
+        # Structural check: 1 CalDAV REPORT query per enabled calendar, 0 GETs.
+        query_paths = [call[1] for call in store.calls if call[0] == "query"]
+        assert sorted(query_paths) == ["/owner/ics-ics-1/", "/owner/priv-1/"]
         assert not any(call[0] == "get" for call in store.calls)
 
         fetched = agent.get_event(actor=actor, event_id=event_id)
