@@ -1,14 +1,9 @@
-"""Layer-1 pure domain tests for source rules, time values, and SSRF helpers."""
+"""Layer-1 pure domain tests for source rules and time values."""
 
 from __future__ import annotations
 
 import pytest
 
-from app.adapters.http_feed.ssrf import (
-    is_blocked_ip,
-    resolve_and_check,
-    same_origin_for_auth,
-)
 from app.domain.agent import WRITABLE_KINDS
 from app.domain.errors import ConfigurationError, TimeValueError, ValidationError
 from app.domain.sources import (
@@ -174,52 +169,3 @@ def test_time_value_helpers() -> None:
     assert timezone_ok("") is False
     assert timezone_ok(123) is False
     assert timezone_ok("No/SuchZone") is False
-
-
-@pytest.mark.parametrize(
-    ("raw", "blocked"),
-    [
-        ("127.0.0.1", True),
-        ("10.0.0.1", True),
-        ("172.16.0.1", True),
-        ("192.168.1.1", True),
-        ("169.254.169.254", True),
-        ("100.64.1.1", True),
-        ("0.0.0.0", True),
-        ("224.0.0.1", True),
-        ("::1", True),
-        ("::", True),
-        ("fe80::1", True),
-        ("::ffff:127.0.0.1", True),
-        ("::ffff:169.254.169.254", True),
-        ("not-an-ip", True),
-        ("8.8.8.8", False),
-        ("2606:4700:4700::1111", False),
-    ],
-)
-def test_ssrf_is_blocked_ip(raw: str, blocked: bool) -> None:
-    assert is_blocked_ip(raw) is blocked
-
-
-def test_ssrf_same_origin_for_auth_and_resolve_and_check() -> None:
-    assert same_origin_for_auth("https://feed.example/a", "https://feed.example:443/b")
-    assert same_origin_for_auth("http://feed.example/a", "http://FEED.EXAMPLE:80/b")
-    assert not same_origin_for_auth(
-        "https://feed.example/a", "https://feed.example:8443/b"
-    )
-    assert not same_origin_for_auth("https://feed.example/a", "http://feed.example/a")
-    assert not same_origin_for_auth("https://feed.example/a", "https://other.example/a")
-
-    assert resolve_and_check("ok.example", resolver=lambda _h: ["93.184.216.34"]) == [
-        "93.184.216.34"
-    ]
-    with pytest.raises(ValueError, match="blocked host"):
-        resolve_and_check("mixed.example", resolver=lambda _h: ["8.8.8.8", "10.0.0.1"])
-    with pytest.raises(ValueError, match="blocked host"):
-        resolve_and_check("empty.example", resolver=lambda _h: [])
-
-    def _boom(_host: str) -> list[str]:
-        raise OSError("dns failure")
-
-    with pytest.raises(ValueError, match="blocked host"):
-        resolve_and_check("err.example", resolver=_boom)

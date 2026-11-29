@@ -9,7 +9,7 @@ from pathlib import Path
 
 _SPEC = importlib.util.spec_from_file_location(
     "radicale_rights",
-    Path(__file__).resolve().parents[1] / "deploy" / "radicale_rights.py",
+    Path(__file__).resolve().parents[2] / "deploy" / "radicale_rights.py",
 )
 assert _SPEC is not None and _SPEC.loader is not None
 _MOD = importlib.util.module_from_spec(_SPEC)

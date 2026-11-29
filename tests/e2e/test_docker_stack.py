@@ -17,7 +17,7 @@ from urllib.parse import quote, urlencode
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 EXPECTED_SERVICES = {"hub", "radicale", "caddy", "litestream", "backup"}
 HTTPS_PORT = 8443
 _PERF_EVENT_COUNT_DEFAULT = 200

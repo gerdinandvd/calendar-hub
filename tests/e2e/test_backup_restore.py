@@ -13,7 +13,7 @@ from urllib.parse import quote, urlencode
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 PROJECT = "calendar-hub-restore"
 PORT = 8444
 RESTORE_LIMIT_SECONDS = 4 * 60 * 60

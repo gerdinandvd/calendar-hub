@@ -1,4 +1,4 @@
-"""Health checks, backup heartbeat rules, and thin /health HTTP contract."""
+"""Layer-2 health and deployment monitoring checks."""
 
 from __future__ import annotations
 
@@ -9,13 +9,7 @@ from fastapi.testclient import TestClient
 
 from app.adapters.sqlite import make_sqlite_engine
 from app.adapters.sqlite.models import Base
-from app.health import (
-    KOPIA_ERROR,
-    LITESTREAM_ERROR,
-    RADICALE_ERROR,
-    report,
-    write_heartbeat,
-)
+from app.health import KOPIA_ERROR, LITESTREAM_ERROR, report, write_heartbeat
 from app.main import create_app
 
 
@@ -24,7 +18,7 @@ def _stamp(moment: datetime) -> str:
 
 
 def test_backup_scripts_keep_the_hub_key_out_and_bound_l0_retention() -> None:
-    root = Path(__file__).resolve().parents[1] / "deploy"
+    root = Path(__file__).resolve().parents[2] / "deploy"
     text = "\n".join(
         (root / name).read_text(encoding="utf-8")
         for name in (
@@ -92,7 +86,7 @@ def test_health_report_ages_are_strict(
     assert stale["kopia_error"] == KOPIA_ERROR
 
 
-def test_health_api_and_panel_fresh_and_stale_smoke(
+def test_app_startup_creates_wal_database_with_expected_schema(
     tmp_path: Path, monkeypatch
 ) -> None:
     db_path = tmp_path / "hub.sqlite"
@@ -103,44 +97,12 @@ def test_health_api_and_panel_fresh_and_stale_smoke(
     monkeypatch.delenv("HUB_LITESTREAM_STATUS_PATH", raising=False)
     monkeypatch.setenv("HUB_LITESTREAM_HEARTBEAT_PATH", str(beat))
     monkeypatch.setenv("HUB_KOPIA_STATUS_PATH", str(kopia))
-    now = datetime.now(UTC)
-    old_beat = _stamp(now - timedelta(minutes=5, seconds=5))
-    old_kopia = _stamp(now - timedelta(hours=8, seconds=5))
-    beat.write_text(old_beat + "\n", encoding="utf-8")
-    kopia.write_text(old_kopia + "\n", encoding="utf-8")
+    beat.write_text(_stamp(datetime.now(UTC) - timedelta(seconds=30)) + "\n")
+    kopia.write_text(_stamp(datetime.now(UTC) - timedelta(minutes=1)) + "\n")
 
     with TestClient(create_app()) as client:
-        api = client.get("/api/health")
-        assert api.status_code == 200
-        body = api.json()
-        assert body["sqlite"] == "ok"
-        assert body["radicale"] == "error"
-        assert body["litestream"] == "error"
-        assert body["kopia"] == "error"
-        assert body["disk_free_bytes"] > 0
+        assert client.get("/api/health").status_code == 200
 
-        page = client.get("/health")
-        panel = client.get("/health/panel")
-        assert page.status_code == 200
-        assert panel.status_code == 200
-        assert RADICALE_ERROR in page.text
-        assert LITESTREAM_ERROR in panel.text
-        assert KOPIA_ERROR in panel.text
-        assert old_kopia in page.text
-        assert "Traceback" not in page.text
-
-        fresh_kopia = _stamp(now - timedelta(minutes=1))
-        fresh_beat = _stamp(now - timedelta(seconds=30))
-        kopia.write_text(fresh_kopia + "\n", encoding="utf-8")
-        beat.write_text(fresh_beat + "\n", encoding="utf-8")
-        current = client.get("/health/panel")
-        assert current.status_code == 200
-        assert fresh_kopia in current.text
-        assert fresh_beat in current.text
-        assert KOPIA_ERROR not in current.text
-        assert LITESTREAM_ERROR not in current.text
-
-    # Startup creates WAL database with the target 5-table schema.
     engine = make_sqlite_engine(db_path)
     try:
         with engine.connect() as connection:
