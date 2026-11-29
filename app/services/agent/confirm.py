@@ -1,53 +1,29 @@
-"""Short-lived single-use delete confirmation tokens."""
+"""Legacy confirm-store facade delegating to InMemoryConfirmStore."""
 
 from __future__ import annotations
 
-import secrets
-import threading
-import time
-from dataclasses import dataclass
+from app.adapters.system import InMemoryConfirmStore
+from app.domain.agent import CONFIRM_TTL_SECONDS
+from app.domain.types import ConfirmRecord
 
-from app.services.agent.types import CONFIRM_TTL_SECONDS
-
-
-@dataclass(frozen=True)
-class ConfirmRecord:
-    event_id: str
-    preview: dict
-    expires_at: float
+_LEGACY_TOKEN_ID = "legacy"
 
 
 class ConfirmStore:
-    """In-process confirm tokens. Bound to one hub process."""
+    """Compatibility wrapper over token-scoped InMemoryConfirmStore."""
 
     def __init__(self, ttl: float = CONFIRM_TTL_SECONDS) -> None:
-        self.ttl = ttl
-        self._items: dict[str, ConfirmRecord] = {}
-        self._lock = threading.Lock()
+        self._store = InMemoryConfirmStore(ttl=ttl)
 
-    def issue(self, event_id: str, preview: dict) -> tuple[str, float]:
-        token = secrets.token_urlsafe(24)
-        expires = time.monotonic() + self.ttl
-        with self._lock:
-            self._purge_locked(time.monotonic())
-            self._items[token] = ConfirmRecord(
-                event_id=event_id, preview=preview, expires_at=expires
-            )
-        return token, time.time() + self.ttl
+    def issue(
+        self, event_id: str, preview: dict, *, token_id: str = _LEGACY_TOKEN_ID
+    ) -> tuple[str, float]:
+        token, expires_at = self._store.issue(
+            token_id=token_id, event_id=event_id, preview=preview
+        )
+        return token, expires_at.timestamp()
 
-    def consume(self, token: str, event_id: str) -> ConfirmRecord | None:
-        now = time.monotonic()
-        with self._lock:
-            self._purge_locked(now)
-            record = self._items.get(token)
-            if record is None:
-                return None
-            if record.event_id != event_id:
-                return None
-            del self._items[token]
-            return record
-
-    def _purge_locked(self, now: float) -> None:
-        expired = [key for key, row in self._items.items() if row.expires_at <= now]
-        for key in expired:
-            del self._items[key]
+    def consume(
+        self, token: str, event_id: str, *, token_id: str = _LEGACY_TOKEN_ID
+    ) -> ConfirmRecord | None:
+        return self._store.consume(token, token_id=token_id, event_id=event_id)

@@ -1,14 +1,11 @@
-"""Agent HTTP/MCP domain facade."""
+"""Legacy agent service facade (scheduled for deletion in Phase 7)."""
 
 from app.services.agent.auth import (
+    VerifiedToken,
     authenticate_agent,
-    bind_current_token,
     create_token,
-    current_token,
     list_tokens,
-    require_current_write,
     require_scope,
-    reset_current_token,
     revoke_token,
     verify_bearer,
 )
@@ -28,19 +25,16 @@ __all__ = [
     "ConfirmStore",
     "SCOPE_READ",
     "SCOPE_WRITE",
+    "VerifiedToken",
     "authenticate_agent",
-    "bind_current_token",
     "create_event",
     "create_token",
-    "current_token",
     "delete_event_flow",
     "get_event",
     "list_agent_calendars",
     "list_or_search_events",
     "list_tokens",
-    "require_current_write",
     "require_scope",
-    "reset_current_token",
     "revoke_token",
     "update_event",
     "verify_bearer",

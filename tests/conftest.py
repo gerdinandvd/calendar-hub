@@ -55,7 +55,7 @@ def hub_client(
             host_addresses=lambda _host: ["127.0.0.1"],
         ),
     )
-    bind_mcp(client.app.state.engine, fake_radicale, client.app.state.agent_confirms)
+    bind_mcp(client.app.state.agent_service)
     try:
         yield client
     finally:

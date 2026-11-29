@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
 from app.domain.errors import CalendarParseError
 
@@ -15,6 +16,7 @@ __all__ = [
     "CalendarFeed",
     "CalendarObject",
     "CalendarParseError",
+    "ConfirmRecord",
     "EventMappingRecord",
     "FeedCursor",
     "FeedSnapshot",
@@ -170,6 +172,14 @@ class VerifiedToken:
     id: str
     name: str
     scopes: frozenset[str]
+
+
+@dataclass(frozen=True)
+class ConfirmRecord:
+    token_id: str
+    event_id: str
+    preview: dict[str, Any]
+    expires_at: float
 
 
 @dataclass(frozen=True)

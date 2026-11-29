@@ -186,6 +186,8 @@ ignore_imports = [
     "app.radicale.client -> app.adapters.radicale.client",
     "app.secrets -> app.adapters.crypto.cipher",
     "app.sync.runner -> app.adapters.sync.coordinator",
+    "app.services.agent.auth -> app.application.tokens",
+    "app.services.agent.events -> app.application.agent",
 ]
 
 [[tool.importlinter.contracts]]
@@ -297,6 +299,12 @@ name = "UI must not import the owner JSON API"
 type = "forbidden"
 source_modules = ["app.ui"]
 forbidden_modules = ["app.api"]
+
+[[tool.importlinter.contracts]]
+name = "MCP must not import legacy services"
+type = "forbidden"
+source_modules = ["app.mcp"]
+forbidden_modules = ["app.services"]
 
 [[tool.importlinter.contracts]]
 name = "Adapters must not import presentation"

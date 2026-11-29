@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import html
 import http.client
 import logging
 import queue
@@ -430,11 +431,21 @@ def _parse_calendar_responses(
         path = urlsplit(text).path or text
         if not path.startswith("/"):
             path = prefix + path.lstrip("/")
-        calendar = data_match.group(1).strip()
+        calendar = _decode_calendar_data(data_match.group(1))
         if not calendar:
             continue
         results.append((path, calendar))
     return results
+
+
+def _decode_calendar_data(raw: bytes) -> bytes:
+    stripped = raw.strip()
+    if stripped.startswith(b"<![CDATA[") and stripped.endswith(b"]]>"):
+        return stripped[9:-3].strip()
+    if not stripped:
+        return b""
+    text = html.unescape(stripped.decode("utf-8", errors="replace")).strip()
+    return text.encode("utf-8")
 
 
 def _propstat_failed(payload: bytes) -> bool:
