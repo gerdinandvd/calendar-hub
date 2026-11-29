@@ -86,13 +86,11 @@ def _sentence(request: Request, text: str) -> str:
 
 
 def _sync_rows(request: Request) -> list[dict]:
-    from app.services.sources.sync_ops import list_sync_status
-
-    service = getattr(request.app.state, "ics_sync_service", None)
-    if service is None:
-        raw = list_sync_status(request.app.state.engine)
-    else:
-        raw = [
+    service = request.app.state.ics_sync_service
+    rows = []
+    for item in service.list_sync_status():
+        message = item.last_error_message or ""
+        rows.append(
             {
                 "id": item.id,
                 "name": item.name,
@@ -102,23 +100,10 @@ def _sync_rows(request: Request) -> list[dict]:
                 "status_label": item.status_label,
                 "last_success_at": item.last_success_at,
                 "last_error_at": item.last_error_at,
-                "last_error_message": item.last_error_message,
+                "last_error_message": _sentence(request, message) if message else "",
                 "events_seen": item.events_seen,
                 "events_upserted": item.events_upserted,
                 "events_deleted": item.events_deleted,
             }
-            for item in service.list_sync_status()
-        ]
-        # Keep webhook rows visible until Phase 7 deletes that surface.
-        seen = {item["id"] for item in raw}
-        for item in list_sync_status(request.app.state.engine):
-            if item["kind"] == "webhook" and item["id"] not in seen:
-                raw.append(item)
-    rows = []
-    for source in raw:
-        row = dict(source)
-        message = row.get("last_error_message") or ""
-        if message:
-            row["last_error_message"] = _sentence(request, message)
-        rows.append(row)
+        )
     return rows

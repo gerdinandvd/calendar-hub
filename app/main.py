@@ -9,26 +9,21 @@ from fastapi import FastAPI
 from app.access import install_access
 from app.adapters.crypto import AesGcmCipher
 from app.adapters.http_feed import HttpFeedFetcher
-from app.adapters.sqlite import SqliteUnitOfWork, make_sqlite_engine
-from app.adapters.sync import InProcessSyncCoordinator
+from app.adapters.radicale import RadicaleCalendarStore
+from app.adapters.sqlite import SqliteUnitOfWork, initialize_schema, make_sqlite_engine
+from app.adapters.sync import InProcessSyncCoordinator, Scheduler
 from app.adapters.system import (
     InMemoryConfirmStore,
     InMemoryRateLimiter,
     StructuredAuditLogger,
     SystemClock,
 )
-from app.api.routers.agent import router as agent_router
-from app.api.routers.caldav_info import router as caldav_router
 from app.api.routers.health import router as health_router
-from app.api.routers.sources import router as sources_router
-from app.api.routers.sync import router as sync_router
-from app.api.routers.webhooks import router as webhooks_router
 from app.application.agent import AgentService
 from app.application.ics_sync import IcsSyncService
 from app.application.sources import SourceService
 from app.application.tokens import TokenService
 from app.config import Settings
-from app.db.models import Base
 from app.health import Heartbeat
 from app.log import configure_logging
 from app.mcp.auth import AgentBearerMiddleware
@@ -37,14 +32,6 @@ from app.mcp.server import build_mcp_app
 from app.mcp.server import mcp as mcp_server
 from app.ports.calendar_store import CalendarStore
 from app.ports.feed import FeedFetcher
-from app.radicale.client import RadicaleClient
-from app.services.agent.query import ensure_mapping_uid_index
-from app.services.sources.sync_ops import (
-    ensure_sync_states,
-    migrate_ics_collection_paths,
-)
-from app.sync.runner import arm, set_coordinator
-from app.sync.scheduler import Scheduler
 from app.ui.pages import router as pages_router
 
 
@@ -71,13 +58,10 @@ _mcp_mount = _McpMount()
 
 
 def bind_calendar_store(app: FastAPI, store: CalendarStore) -> None:
-    """Keep calendar store, scheduler, and services pointing at the same store."""
+    """Keep calendar store and services pointing at the same store."""
 
     app.state.calendar_store = store
     app.state.radicale = store
-    scheduler = getattr(app.state, "scheduler", None)
-    if scheduler is not None:
-        scheduler.radicale = store
     service = getattr(app.state, "source_service", None)
     if service is not None:
         service.rebind_store(store)
@@ -113,7 +97,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.cipher = cipher
     feed_fetcher = HttpFeedFetcher(default_timeout=settings.ics_timeout)
     app.state.feed_fetcher = feed_fetcher
-    calendar_store = RadicaleClient(
+    calendar_store = RadicaleCalendarStore(
         base_url=settings.radicale_url,
         username=settings.radicale_internal_user,
         password=settings.radicale_internal_password,
@@ -130,7 +114,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     coordinator = InProcessSyncCoordinator(engine=engine, clock=clock, audit=audit)
     app.state.coordinator = coordinator
-    set_coordinator(coordinator)
     app.state.ics_sync_service = IcsSyncService(
         uow=cast(Any, uow),
         calendar_store=calendar_store,
@@ -146,11 +129,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         with engine.connect() as connection:
             connection.exec_driver_sql("SELECT 1")
-        Base.metadata.create_all(engine)
-        ensure_mapping_uid_index(engine)
-        ensure_sync_states(engine)
-        migrate_ics_collection_paths(engine, app.state.radicale)
-        app.state.webhook_rates = InMemoryRateLimiter()
+        initialize_schema(engine)
         app.state.agent_rates = InMemoryRateLimiter()
         app.state.failed_auth_rates = InMemoryRateLimiter(limit=20, window=60.0)
         app.state.agent_confirms = InMemoryConfirmStore(clock=clock)
@@ -175,14 +154,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         _mcp_mount.app = AgentBearerMiddleware(
             mcp_asgi, agent_service=app.state.agent_service
         )
-        arm()
+        coordinator.arm()
         heartbeat = Heartbeat()
         app.state.heartbeat = heartbeat
         heartbeat.start()
         scheduler = Scheduler(
-            engine,
-            app.state.radicale,
             driver=app.state.ics_sync_service,
+            coordinator=coordinator,
         )
         app.state.scheduler = scheduler
         scheduler.start()
@@ -205,11 +183,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.settings = settings or Settings.from_env()
     install_access(application)
     application.include_router(health_router)
-    application.include_router(sources_router)
-    application.include_router(sync_router)
-    application.include_router(webhooks_router)
-    application.include_router(caldav_router)
-    application.include_router(agent_router)
     application.include_router(pages_router)
     application.mount("/mcp", _mcp_mount)
     return application

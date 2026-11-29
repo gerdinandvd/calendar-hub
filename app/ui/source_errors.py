@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+
 from app.domain.errors import (
     CalendarStoreError,
     CapacityError,
@@ -13,7 +15,6 @@ from app.domain.errors import (
     SyncBusyError,
     ValidationError,
 )
-from app.services.sources.types import SourceFailure, _failure, _field
 
 _FIELD_KEYS = {
     "empty_name": "sentence.enter_name",
@@ -35,39 +36,70 @@ _VALIDATION_CODES = {
 }
 
 
+@dataclass
+class SourceFailure:
+    status: int
+    error: str
+    detail: str
+    fields: dict[str, str] = field(default_factory=dict)
+
+
+def make_failure(
+    status: int,
+    detail: str,
+    fields: dict[str, str] | None = None,
+    *,
+    error: str | None = None,
+) -> SourceFailure:
+    found = fields or {}
+    if error is not None:
+        code = error
+    elif status == 404:
+        code = "not_found"
+    elif status >= 500:
+        code = "internal_error"
+    else:
+        code = "invalid_request"
+    return SourceFailure(status=status, error=code, detail=detail, fields=found)
+
+
+def make_field_failure(name: str, message: str) -> SourceFailure:
+    return make_failure(422, message, {name: message})
+
+
 def domain_to_failure(exc: DomainError) -> SourceFailure:
-    """Translate a domain error into the legacy SourceFailure shape used by forms."""
+    """Translate a domain error into the UI SourceFailure shape used by forms."""
 
     if isinstance(exc, NotFoundError):
-        return _failure(404, "sentence.not_found")
+        return make_failure(404, "sentence.not_found")
     if isinstance(exc, SyncBusyError):
-        return _failure(409, "sentence.sync_running", error="sync_running")
+        return make_failure(409, "sentence.sync_running", error="sync_running")
     if isinstance(exc, CapacityError):
         if exc.code == "max_events":
-            return _failure(422, "sentence.capacity")
-        return _failure(422, "sentence.max_sources")
+            return make_failure(422, "sentence.capacity")
+        return make_failure(422, "sentence.max_sources")
     if isinstance(exc, ConflictError):
-        return _field(exc.field or "name", "sentence.name_used")
+        return make_field_failure(exc.field or "name", "sentence.name_used")
     if isinstance(exc, ConfigurationError):
-        return _failure(500, str(exc) if str(exc) else "sentence.secret_key")
+        return make_failure(500, str(exc) if str(exc) else "sentence.secret_key")
     if isinstance(exc, SecretKeyError):
-        return _failure(500, "sentence.secret_key")
+        return make_failure(500, "sentence.secret_key")
     if isinstance(exc, CalendarStoreError):
         if exc.operation == "delete":
-            return _failure(500, "sentence.calendar_deleted")
-        return _failure(500, "sentence.calendar_saved")
+            return make_failure(500, "sentence.calendar_deleted")
+        return make_failure(500, "sentence.calendar_saved")
     if isinstance(exc, ValidationError):
         mapped = _VALIDATION_CODES.get(exc.code)
         if mapped is not None:
             status, detail, error = mapped
-            return _failure(status, detail, error=error)
+            return make_failure(status, detail, error=error)
         fields = {
             name: _FIELD_KEYS.get(code, code) for name, code in exc.fields.items()
         }
         if fields:
-            return _failure(422, " ".join(fields.values()), fields)
-        return _failure(422, "sentence.enter_name")
-    return _failure(500, "sentence.calendar_saved")
+            return make_failure(422, " ".join(fields.values()), fields)
+        return make_failure(422, "sentence.enter_name")
+    return make_failure(500, "sentence.calendar_saved")
 
 
 def view_as_dict(view) -> dict:

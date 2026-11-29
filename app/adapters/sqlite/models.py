@@ -1,4 +1,4 @@
-"""Fresh control-plane schema. No webhook or Google OAuth columns."""
+"""Control-plane SQLite schema."""
 
 from __future__ import annotations
 

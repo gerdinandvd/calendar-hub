@@ -4,7 +4,8 @@ import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from app.radicale.client import RadicaleClient, RadicaleError
+from app.adapters.radicale.client import RadicaleCalendarStore as RadicaleClient
+from app.domain.errors import CalendarStoreError as RadicaleError
 
 
 class _Handler(BaseHTTPRequestHandler):

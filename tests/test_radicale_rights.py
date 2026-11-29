@@ -58,7 +58,7 @@ def test_owner_ics_paths_are_read_only_and_others_writable() -> None:
     assert "collection: ^owner/(?!ics-).*\npermissions: RrWw" in text
     assert text.index("^owner/ics-") < text.index("^owner/(?!ics-)")
     assert re.fullmatch(r"^owner/ics-.*", "owner/ics-abc")
-    assert re.fullmatch(r"^owner/(?!ics-).*", "owner/webhook-1")
+    assert re.fullmatch(r"^owner/(?!ics-).*", "owner/private-1")
     assert re.fullmatch(r"^owner/(?!ics-).*", "owner/ics-abc") is None
 
 
@@ -88,5 +88,5 @@ def test_dotted_owner_name_is_escaped_in_collection_patterns() -> None:
     rules = _parse_rules(text)
     assert r"user\.name" in text
     assert _authorize(rules, "user.name", "user.name/ics-x") == "Rr"
-    assert _authorize(rules, "user.name", "user.name/webhook-1") == "RrWw"
+    assert _authorize(rules, "user.name", "user.name/private-1") == "RrWw"
     assert _authorize(rules, "username", "user.name/ics-x") is None

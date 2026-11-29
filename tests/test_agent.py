@@ -1,192 +1,71 @@
-"""Agent HTTP API, PATs, and MCP mount."""
+"""Agent PATs, Tokens UI, and MCP mount."""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import UTC, datetime
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
-from tests.helpers import JSON
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from tests.helpers import create_private_source
 
-from app.services.agent import create_token
+from app.adapters.sqlite.models import AgentTokenRow, EventMappingRow
+from app.adapters.system import InMemoryConfirmStore, InMemoryRateLimiter
+from app.domain.agent import MAX_BODY
+from app.domain.expand import expand_object
+from app.domain.types import CalendarEvent, CalendarObject, VerifiedToken
+from app.mcp import server as mcp_server
 
 
-def _bearer(engine, scopes: list[str] | None = None) -> str:
-    _public, plain = create_token(
-        engine,
+def _bearer(client: TestClient, scopes: list[str] | None = None) -> str:
+    created = client.app.state.token_service.create_token(
         name="agent",
         scopes=scopes or ["calendars:read", "calendars:write"],
     )
-    assert isinstance(plain, str)
-    return plain
+    return created.plaintext
 
 
-def _private(client: TestClient) -> dict:
-    response = client.post(
-        "/api/sources",
-        json={"name": "Desk", "kind": "private", "timezone": "UTC"},
-        headers=JSON,
+def _fake_mcp_ctx(token: VerifiedToken) -> object:
+    return SimpleNamespace(
+        request_context=SimpleNamespace(
+            request=SimpleNamespace(state=SimpleNamespace(agent_token=token))
+        )
     )
-    assert response.status_code == 201, response.text
+
+
+def _mcp_call(
+    client: TestClient,
+    token: str,
+    method: str,
+    params: dict | None = None,
+    *,
+    extra_headers: dict[str, str] | None = None,
+) -> dict:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+        **(extra_headers or {}),
+    }
+    response = client.post(
+        "/mcp/",
+        headers=headers,
+        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+    )
+    assert response.status_code == 200, response.text
+    ctype = response.headers.get("content-type", "")
+    if "text/event-stream" in ctype:
+        for line in response.text.splitlines():
+            if line.startswith("data: "):
+                return json.loads(line[6:])
+        raise AssertionError(f"No SSE data frame in: {response.text}")
     return response.json()
 
 
-def test_agent_requires_bearer(hub_client) -> None:
-    client = hub_client
-    response = client.get("/api/agent/v1/calendars")
-    assert response.status_code == 401
-    assert response.json()["error"] == "unauthorized"
-
-
-def test_agent_scope_and_crud(hub_client, fake_radicale) -> None:
-    client, fake = hub_client, fake_radicale
-    source = _private(client)
-    read_only = _bearer(client.app.state.engine, ["calendars:read"])
-    full = _bearer(client.app.state.engine, ["calendars:read", "calendars:write"])
-
-    listed = client.get(
-        "/api/agent/v1/calendars",
-        headers={"Authorization": f"Bearer {read_only}"},
-    )
-    assert listed.status_code == 200
-    assert listed.json()["calendars"][0]["id"] == source["id"]
-
-    refused = client.post(
-        "/api/agent/v1/events",
-        headers={"Authorization": f"Bearer {read_only}", **JSON},
-        json={
-            "calendar": source["id"],
-            "summary": "Meet",
-            "start": "2031-05-01T09:00:00",
-            "end": "2031-05-01T10:00:00",
-            "timezone": "UTC",
-        },
-    )
-    assert refused.status_code == 403
-
-    created = client.post(
-        "/api/agent/v1/events",
-        headers={"Authorization": f"Bearer {full}", **JSON},
-        json={
-            "calendar": source["id"],
-            "summary": "Meet",
-            "start": "2031-05-01T09:00:00",
-            "end": "2031-05-01T10:00:00",
-            "timezone": "UTC",
-        },
-    )
-    assert created.status_code == 200, created.text
-    event = created.json()
-    assert event["summary"] == "Meet"
-    assert event["id"]
-    assert fake.events
-
-    window = client.get(
-        "/api/agent/v1/events",
-        headers={"Authorization": f"Bearer {full}"},
-        params={"from": "2031-05-01T00:00:00", "to": "2031-05-02T00:00:00"},
-    )
-    assert window.status_code == 200
-    body = window.json()
-    assert body["applied_defaults"] == {}
-    assert body["window"]["from"].startswith("2031-05-01")
-    assert len(body["events"]) == 1
-
-    preview = client.delete(
-        f"/api/agent/v1/events/{event['id']}",
-        headers={"Authorization": f"Bearer {full}"},
-    )
-    assert preview.status_code == 200
-    token = preview.json()["confirm_token"]
-    assert token
-    assert fake.events
-
-    deleted = client.delete(
-        f"/api/agent/v1/events/{event['id']}",
-        headers={"Authorization": f"Bearer {full}"},
-        params={"confirm_token": token},
-    )
-    assert deleted.status_code == 200
-    assert deleted.json()["ok"] is True
-    assert not fake.events
-
-
-def test_agent_rejects_ics_writes(hub_client) -> None:
-    client = hub_client
-    response = client.post(
-        "/api/sources",
-        json={
-            "name": "Feed",
-            "kind": "ics",
-            "ics_url": "https://example.test/cal.ics",
-            "poll_seconds": 3600,
-        },
-        headers=JSON,
-    )
-    assert response.status_code == 201, response.text
-    source = response.json()
-    token = _bearer(client.app.state.engine)
-    created = client.post(
-        "/api/agent/v1/events",
-        headers={"Authorization": f"Bearer {token}", **JSON},
-        json={
-            "calendar": source["id"],
-            "summary": "Nope",
-            "start": "2031-05-01T09:00:00",
-            "end": "2031-05-01T10:00:00",
-            "timezone": "UTC",
-        },
-    )
-    assert created.status_code == 422
-    assert created.json()["error"] == "invalid_request"
-
-
-def test_agent_list_default_window_echo(hub_client) -> None:
-    client = hub_client
-    _private(client)
-    token = _bearer(client.app.state.engine)
-    response = client.get(
-        "/api/agent/v1/events",
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    assert response.status_code == 200
-    body = response.json()
-    assert body["applied_defaults"]["window"] == "now/+7d"
-    assert body["window"] is not None
-    assert body["pagination"]["limit"] == 50
-
-
-def test_lazy_backfill_maps_caldav_object(hub_client, fake_radicale) -> None:
-    client, fake = hub_client, fake_radicale
-    source = _private(client)
-    path = f"{source['collection_path'].rstrip('/')}/caldav-only.ics"
-    fake.events[path] = (
-        b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n"
-        b"UID:caldav-only\r\nDTSTAMP:20310501T000000Z\r\n"
-        b"DTSTART;TZID=UTC:20310503T120000\r\n"
-        b"DTEND;TZID=UTC:20310503T130000\r\n"
-        b"SUMMARY:Phone\r\nDESCRIPTION:\r\nLOCATION:\r\n"
-        b"END:VEVENT\r\nEND:VCALENDAR\r\n"
-    )
-    token = _bearer(client.app.state.engine)
-    response = client.get(
-        "/api/agent/v1/events",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"from": "2031-05-01T00:00:00", "to": "2031-05-10T00:00:00"},
-    )
-    assert response.status_code == 200, response.text
-    events = response.json()["events"]
-    assert len(events) == 1
-    assert events[0]["summary"] == "Phone"
-    assert events[0]["id"]
-    detail = client.get(
-        f"/api/agent/v1/events/{events[0]['id']}",
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    assert detail.status_code == 200
-    assert detail.json()["summary"] == "Phone"
-
-
 def test_admin_tokens_page_and_revoke(hub_client) -> None:
-    from sqlalchemy.orm import Session
-
-    from app.adapters.sqlite.models import AgentTokenRow
-
     client = hub_client
     page = client.get("/tokens")
     assert page.status_code == 200
@@ -199,7 +78,6 @@ def test_admin_tokens_page_and_revoke(hub_client) -> None:
     assert created.status_code == 200
     assert created.headers.get("cache-control") == "no-store"
     assert b"ch_" in created.content
-    import re
 
     match = re.search(rb"ch_[A-Za-z0-9_-]+", created.content)
     assert match is not None
@@ -223,7 +101,7 @@ def test_admin_tokens_page_and_revoke(hub_client) -> None:
     )
     assert revoked.status_code == 200
     denied = client.post(
-        "/mcp",
+        "/mcp/",
         headers={"Authorization": f"Bearer {plaintext}"},
         json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
     )
@@ -232,13 +110,10 @@ def test_admin_tokens_page_and_revoke(hub_client) -> None:
 
 def test_mcp_requires_bearer_and_lists_tools(hub_client) -> None:
     client = hub_client
-    denied = client.post("/mcp")
+    denied = client.post("/mcp/")
     assert denied.status_code == 401
-    token = _bearer(client.app.state.engine)
-    # Streamable HTTP initialize is protocol-specific; mount + auth is enough here.
-    from app.mcp.server import mcp
-
-    names = {tool.name for tool in mcp._tool_manager.list_tools()}
+    token = _bearer(client)
+    names = {tool.name for tool in mcp_server.mcp._tool_manager.list_tools()}
     assert names == {
         "list_calendars",
         "list_events",
@@ -251,87 +126,7 @@ def test_mcp_requires_bearer_and_lists_tools(hub_client) -> None:
     assert token.startswith("ch_")
 
 
-def test_agent_patch_search_fields_and_confirm(hub_client, fake_radicale) -> None:
-    client, fake = hub_client, fake_radicale
-    source = _private(client)
-    token = _bearer(client.app.state.engine)
-    auth = {"Authorization": f"Bearer {token}"}
-    created = client.post(
-        "/api/agent/v1/events",
-        headers={**auth, **JSON},
-        json={
-            "calendar": source["id"],
-            "summary": "Alpha",
-            "description": "Find me later",
-            "location": "Room",
-            "start": "2032-06-01T09:00:00",
-            "end": "2032-06-01T10:00:00",
-            "timezone": "UTC",
-            "status": "confirmed",
-            "rrule": "FREQ=DAILY;COUNT=3",
-        },
-    )
-    assert created.status_code == 200, created.text
-    event_id = created.json()["id"]
-
-    patched = client.patch(
-        f"/api/agent/v1/events/{event_id}",
-        headers={**auth, **JSON},
-        json={"summary": "Beta", "description": None, "location": "Hall"},
-    )
-    assert patched.status_code == 200, patched.text
-    assert patched.json()["summary"] == "Beta"
-
-    listed = client.get(
-        "/api/agent/v1/events",
-        headers=auth,
-        params={
-            "from": "2032-06-01T00:00:00",
-            "to": "2032-06-05T00:00:00",
-            "q": "Beta",
-            "fields": "standard",
-        },
-    )
-    assert listed.status_code == 200, listed.text
-    body = listed.json()
-    assert body["fields"] == "standard"
-    assert len(body["events"]) >= 1
-    assert body["events"][0]["location"] == "Hall"
-
-    from app.services.agent import list_or_search_events
-
-    searched = list_or_search_events(
-        client.app.state.engine,
-        fake,
-        mode="search",
-        q="Beta",
-        window_from="2032-06-01T00:00:00",
-        window_to="2032-06-10T00:00:00",
-        calendars=None,
-        limit=10,
-        cursor=None,
-        fields="standard",
-    )
-    assert isinstance(searched, dict)
-    assert searched["q"] == "Beta"
-    assert searched["fields"] == "standard"
-    assert searched["events"]
-    assert "rrule" in searched["events"][0]
-
-    bad = client.delete(
-        f"/api/agent/v1/events/{event_id}",
-        headers=auth,
-        params={"confirm_token": "nope"},
-    )
-    assert bad.status_code == 422
-
-
-def test_expand_weekly_occurrences(hub_client, fake_radicale) -> None:
-    from datetime import UTC, datetime
-
-    from app.services.agent.expand import expand_object
-    from app.sync.ical_types import CalendarEvent, CalendarObject
-
+def test_expand_weekly_occurrences() -> None:
     master = CalendarEvent(
         uid="series-1",
         summary="Standup",
@@ -355,12 +150,7 @@ def test_expand_weekly_occurrences(hub_client, fake_radicale) -> None:
     assert found[0].is_occurrence is True
 
 
-def test_expand_all_day_rrule(hub_client, fake_radicale) -> None:
-    from datetime import UTC, datetime
-
-    from app.services.agent.expand import expand_object
-    from app.sync.ical_types import CalendarEvent, CalendarObject
-
+def test_expand_all_day_rrule() -> None:
     master = CalendarEvent(
         uid="allday-1",
         summary="Holiday",
@@ -385,22 +175,9 @@ def test_expand_all_day_rrule(hub_client, fake_radicale) -> None:
     assert found[0].start == "2032-06-01"
 
 
-def _fake_mcp_ctx(token) -> object:
-    from types import SimpleNamespace
-
-    return SimpleNamespace(
-        request_context=SimpleNamespace(
-            request=SimpleNamespace(state=SimpleNamespace(agent_token=token))
-        )
-    )
-
-
 def test_mcp_tools_call_services(hub_client) -> None:
     client = hub_client
-    source = _private(client)
-    from app.domain.types import VerifiedToken
-    from app.mcp import server as mcp_server
-
+    source = create_private_source(client, name="Desk", timezone_name="UTC")
     ctx = _fake_mcp_ctx(
         VerifiedToken(
             id="mcp-test",
@@ -456,10 +233,7 @@ def test_mcp_tools_call_services(hub_client) -> None:
 
 def test_mcp_read_only_cannot_write(hub_client) -> None:
     client = hub_client
-    source = _private(client)
-    from app.domain.types import VerifiedToken
-    from app.mcp import server as mcp_server
-
+    source = create_private_source(client, name="Desk", timezone_name="UTC")
     ctx = _fake_mcp_ctx(
         VerifiedToken(id="ro", name="ro", scopes=frozenset({"calendars:read"}))
     )
@@ -477,61 +251,11 @@ def test_mcp_read_only_cannot_write(hub_client) -> None:
     assert created["status"] == 403
 
 
-def test_agent_rejects_bad_timezone_and_all_day_flip(hub_client) -> None:
-    client = hub_client
-    source = _private(client)
-    token = _bearer(client.app.state.engine)
-    auth = {"Authorization": f"Bearer {token}", **JSON}
-    bad = client.post(
-        "/api/agent/v1/events",
-        headers=auth,
-        json={
-            "calendar": source["id"],
-            "summary": "Bad tz",
-            "start": "2034-01-01T10:00:00",
-            "end": "2034-01-01T11:00:00",
-            "timezone": 123,
-        },
-    )
-    assert bad.status_code == 422
-    created = client.post(
-        "/api/agent/v1/events",
-        headers=auth,
-        json={
-            "calendar": source["id"],
-            "summary": "Flip",
-            "start": "2034-01-01T10:00:00",
-            "end": "2034-01-01T11:00:00",
-            "timezone": "UTC",
-        },
-    )
-    assert created.status_code == 200, created.text
-    event_id = created.json()["id"]
-    flipped = client.patch(
-        f"/api/agent/v1/events/{event_id}",
-        headers=auth,
-        json={"all_day": True},
-    )
-    assert flipped.status_code == 422
-    ordered = client.post(
-        "/api/agent/v1/events",
-        headers=auth,
-        json={
-            "calendar": source["id"],
-            "summary": "Order",
-            "start": "2034-01-02T12:00:00",
-            "end": "2034-01-02T11:00:00",
-            "timezone": "UTC",
-        },
-    )
-    assert ordered.status_code == 422
-
-
-def test_patch_preserves_exdate_and_exceptions(hub_client, fake_radicale) -> None:
+def test_patch_preserves_exdate_and_exceptions_without_mapping_rows(
+    hub_client, fake_radicale
+) -> None:
     client, fake = hub_client, fake_radicale
-    source = _private(client)
-    token = _bearer(client.app.state.engine)
-    auth = {"Authorization": f"Bearer {token}", **JSON}
+    source = create_private_source(client, name="Desk", timezone_name="UTC")
     new_path = f"{source['collection_path'].rstrip('/')}/keep-series.ics"
     fake.events[new_path] = (
         b"BEGIN:VCALENDAR\r\n"
@@ -555,47 +279,46 @@ def test_patch_preserves_exdate_and_exceptions(hub_client, fake_radicale) -> Non
         b"END:VEVENT\r\n"
         b"END:VCALENDAR\r\n"
     )
-    listed = client.get(
-        "/api/agent/v1/events",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"from": "2035-03-01T00:00:00", "to": "2035-03-06T00:00:00"},
+    ctx = _fake_mcp_ctx(
+        VerifiedToken(
+            id="rw",
+            name="rw",
+            scopes=frozenset({"calendars:read", "calendars:write"}),
+        )
     )
-    assert listed.status_code == 200, listed.text
-    event_id = listed.json()["events"][0]["id"]
-
-    patched = client.patch(
-        f"/api/agent/v1/events/{event_id}",
-        headers=auth,
-        json={"summary": "Series2"},
+    listed = mcp_server.list_events(
+        window_from="2035-03-01T00:00:00",
+        window_to="2035-03-06T00:00:00",
+        ctx=ctx,  # type: ignore[arg-type]
     )
-    assert patched.status_code == 200, patched.text
+    event_id = listed["events"][0]["id"]
+    patched = mcp_server.update_event_tool(
+        event_id,
+        {"summary": "Series2"},
+        ctx=ctx,  # type: ignore[arg-type]
+    )
+    assert patched["summary"] == "Series2"
     stored = fake.events[new_path].decode("utf-8")
     assert "EXDATE" in stored
     assert "RECURRENCE-ID" in stored
     assert "Series2" in stored
 
-    from sqlalchemy import select
-    from sqlalchemy.orm import Session
-
-    from app.adapters.sqlite.models import EventMappingRow
-
     with Session(client.app.state.engine) as session:
         assert session.scalars(select(EventMappingRow)).all() == []
 
 
-def test_confirm_mismatch_keeps_token(hub_client, fake_radicale) -> None:
-    from app.services.agent.confirm import ConfirmStore
+def test_confirm_mismatch_keeps_token() -> None:
+    store = InMemoryConfirmStore(ttl=60)
+    token, _expires = store.issue(
+        token_id="tok-1", event_id="event-a", preview={"id": "event-a"}
+    )
+    assert store.consume(token, token_id="tok-1", event_id="event-b") is None
+    assert store.consume(token, token_id="tok-2", event_id="event-a") is None
+    assert store.consume(token, token_id="tok-1", event_id="event-a") is not None
 
-    store = ConfirmStore(ttl=60)
-    token, _expires = store.issue("event-a", {"id": "event-a"})
-    assert store.consume(token, "event-b") is None
-    assert store.consume(token, "event-a") is not None
 
-
-def test_rate_limiter_does_not_extend_ban(hub_client, fake_radicale) -> None:
-    from app.services.rate_limit import RateLimiter
-
-    limiter = RateLimiter(limit=2, window=60.0)
+def test_rate_limiter_does_not_extend_ban() -> None:
+    limiter = InMemoryRateLimiter(limit=2, window=60.0)
     assert limiter.allow("k", now=100.0) is True
     assert limiter.allow("k", now=101.0) is True
     assert limiter.allow("k", now=102.0) is False
@@ -603,97 +326,11 @@ def test_rate_limiter_does_not_extend_ban(hub_client, fake_radicale) -> None:
     assert limiter.allow("k", now=161.0) is True
 
 
-def test_search_echoes_default_scan_window(hub_client) -> None:
-    client = hub_client
-    _private(client)
-    from app.services.agent import list_or_search_events
-
-    searched = list_or_search_events(
-        client.app.state.engine,
-        client.app.state.radicale,
-        mode="search",
-        q="nothing",
-        window_from=None,
-        window_to=None,
-        calendars=None,
-        limit=10,
-        cursor=None,
-        fields="compact",
-    )
-    assert isinstance(searched, dict)
-    assert searched["applied_defaults"]["window"] == "±366d"
-    assert searched["window"] is not None
-
-
-def test_revoke_token_blocks_agent(hub_client) -> None:
-    client = hub_client
-    from app.services.agent import create_token, revoke_token
-
-    public, plain = create_token(
-        client.app.state.engine,
-        name="temp",
-        scopes=["calendars:read", "calendars:write"],
-    )
-    assert isinstance(public, dict)
-    ok = client.get(
-        "/api/agent/v1/calendars",
-        headers={"Authorization": f"Bearer {plain}"},
-    )
-    assert ok.status_code == 200
-    revoked = revoke_token(client.app.state.engine, public["id"])
-    assert isinstance(revoked, dict)
-    denied = client.get(
-        "/api/agent/v1/calendars",
-        headers={"Authorization": f"Bearer {plain}"},
-    )
-    assert denied.status_code == 401
-    page = client.post(
-        f"/tokens/{public['id']}/revoke",
-        headers={"HX-Request": "true"},
-    )
-    assert page.status_code == 200
-
-
-def _mcp_call(
-    client: TestClient,
-    token: str,
-    method: str,
-    params: dict | None = None,
-    *,
-    extra_headers: dict[str, str] | None = None,
-) -> dict:
-    import json
-
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/json, text/event-stream",
-        "Content-Type": "application/json",
-        **(extra_headers or {}),
-    }
-    response = client.post(
-        "/mcp/",
-        headers=headers,
-        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
-    )
-    assert response.status_code == 200, response.text
-    ctype = response.headers.get("content-type", "")
-    if "text/event-stream" in ctype:
-        for line in response.text.splitlines():
-            if line.startswith("data: "):
-                return json.loads(line[6:])
-        raise AssertionError(f"No SSE data frame in: {response.text}")
-    return response.json()
-
-
 def test_mcp_http_end_to_end_scopes_body_limit_and_rate_limits(
     hub_client, fake_radicale
 ) -> None:
-    import json
-
-    from app.domain.agent import MAX_BODY
-
     client, fake = hub_client, fake_radicale
-    source = _private(client)
+    source = create_private_source(client, name="Desk", timezone_name="UTC")
     ro_token = client.app.state.token_service.create_token(
         name="ro", scopes=["calendars:read"]
     ).plaintext
@@ -738,7 +375,7 @@ def test_mcp_http_end_to_end_scopes_body_limit_and_rate_limits(
     assert denied_payload["status"] == 403
     assert denied_payload["error"] == "forbidden"
 
-    # Read-write PAT creates and lists via REPORT over Streamable HTTP (explicit actor via Request state).
+    # Read-write PAT creates and lists via REPORT over Streamable HTTP.
     created = _mcp_call(
         client,
         rw_token,
@@ -824,11 +461,8 @@ def test_mcp_http_end_to_end_scopes_body_limit_and_rate_limits(
     assert second.json()["error"] == "rate_limited"
 
 
-def test_tokens_ui_validation_errors_and_api_agent_error_branches(hub_client) -> None:
-    from app.domain.agent import MAX_BODY
-
+def test_tokens_ui_validation_errors(hub_client) -> None:
     client = hub_client
-    # Empty name and missing scopes show error on /tokens UI.
     bad_name = client.post(
         "/tokens",
         data={"name": "   ", "scope": ["calendars:read"]},
@@ -849,34 +483,3 @@ def test_tokens_ui_validation_errors_and_api_agent_error_branches(hub_client) ->
         headers={"HX-Request": "true"},
     )
     assert missing_revoke.status_code == 200
-
-    # Agent HTTP API error branches (404, 413, 400, 422, 429).
-    token = client.app.state.token_service.create_token(
-        name="api", scopes=["calendars:read", "calendars:write"]
-    ).plaintext
-    auth = {"Authorization": f"Bearer {token}", **JSON}
-    assert client.get("/api/agent/v1/events/not-valid", headers=auth).status_code == 404
-    assert (
-        client.post(
-            "/api/agent/v1/events",
-            headers=auth,
-            content=b"not-json",
-        ).status_code
-        == 422
-    )
-    assert (
-        client.post(
-            "/api/agent/v1/events",
-            headers=auth,
-            content=b"{" + (b"x" * (MAX_BODY + 10)),
-        ).status_code
-        == 413
-    )
-    assert (
-        client.get(
-            "/api/agent/v1/events",
-            headers=auth,
-            params={"fields": "bogus"},
-        ).status_code
-        == 422
-    )

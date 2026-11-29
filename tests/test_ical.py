@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.sync.ical import (
+from app.domain.ical import (
     CalendarEvent,
     CalendarParseError,
     build_object,

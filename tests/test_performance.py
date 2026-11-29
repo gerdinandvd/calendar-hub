@@ -7,10 +7,10 @@ import time
 import pytest
 from tests.helpers import (
     HX,
-    JSON,
     Feed,
     close_feed_server,
     create_ics_source,
+    create_private_source,
     make_calendar,
     make_event,
     source_state,
@@ -18,7 +18,7 @@ from tests.helpers import (
     trigger_sync,
 )
 
-from app.sync.runner import wait_for
+from app.domain.errors import SyncBusyError, ValidationError
 
 
 def _p95(samples: list[float]) -> float:
@@ -30,12 +30,7 @@ def _p95(samples: list[float]) -> float:
 def test_list_pages_stay_under_300ms(hub_client) -> None:
     client = hub_client
     for number in range(20):
-        created = client.post(
-            "/api/sources",
-            json={"name": f"Source {number}"},
-            headers=JSON,
-        )
-        assert created.status_code == 201, created.text
+        create_private_source(client, name=f"Source {number}")
     samples: list[float] = []
     for path in ("/sources", "/calendars", "/sync"):
         for _repeat in range(10):
@@ -57,28 +52,19 @@ def test_sync_start_answers_within_a_second(hub_client, fake_radicale) -> None:
         feed.default = make_calendar(*make_event("one"))
         created = create_ics_source(client, f"{base}/feed.ics", name="Feed")
         source_id = created["id"]
-        private = client.post("/api/sources", json={"name": "Home"}, headers=JSON)
-        hook = client.post(
-            "/api/sources",
-            json={"name": "Hook", "kind": "webhook"},
-            headers=JSON,
-        )
-        assert private.status_code == 201
-        assert hook.status_code == 201
+        private = create_private_source(client, name="Home")
         started = time.perf_counter()
-        first = trigger_sync(client, source_id)
+        trigger_sync(client, source_id)
         assert time.perf_counter() - started < 1
-        assert first.status_code == 202
         deadline = time.monotonic() + 2
         while len(feed.requests) < 1 and time.monotonic() < deadline:
             time.sleep(0.01)
         assert len(feed.requests) == 1
         for _repeat in range(9):
             started = time.perf_counter()
-            response = trigger_sync(client, source_id)
+            with pytest.raises(SyncBusyError):
+                trigger_sync(client, source_id)
             assert time.perf_counter() - started < 1
-            assert response.status_code == 409
-            assert response.json()["error"] == "sync_running"
 
         started = time.perf_counter()
         panel = client.post(f"/sources/{source_id}/sync?view=sync", headers=HX)
@@ -88,17 +74,14 @@ def test_sync_start_answers_within_a_second(hub_client, fake_radicale) -> None:
         assert ">running<" in panel.text
         assert len(feed.requests) == 1
 
-        private_sync = trigger_sync(client, private.json()["id"])
-        assert private_sync.status_code == 422
-        assert private_sync.json()["error"] == "sync_not_supported"
-        hook_sync = trigger_sync(client, hook.json()["id"])
-        assert hook_sync.status_code == 422
-        assert hook_sync.json()["error"] == "sync_not_supported"
+        with pytest.raises(ValidationError) as exc:
+            trigger_sync(client, private["id"])
+        assert exc.value.code == "sync_not_supported"
     finally:
         if feed.hold is not None:
             feed.hold.set()
         if source_id:
-            wait_for(client.app.state.engine, source_id)
+            client.app.state.coordinator.wait_for(source_id)
         close_feed_server(server)
 
 
@@ -128,8 +111,8 @@ def test_five_thousand_events_finish_within_ten_minutes(
         created = create_ics_source(client, f"{base}/feed.ics", name="Large")
         app_id = id(client.app)
         started = time.perf_counter()
-        assert trigger_sync(client, created["id"]).status_code == 202
-        assert wait_for(client.app.state.engine, created["id"], timeout=600) == "ok"
+        trigger_sync(client, created["id"])
+        assert client.app.state.coordinator.wait_for(created["id"], timeout=600) == "ok"
         assert time.perf_counter() - started < 600
         assert id(client.app) == app_id
         assert len(fake.events) == 5000

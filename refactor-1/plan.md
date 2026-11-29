@@ -70,13 +70,13 @@ Do not redesign the pyramid yet. Make the current suite editable during the move
 
 ## Phase 7 — Delete dropped surfaces and dead code
 
-- [ ] Delete webhook kind, `/api/webhooks`, webhook sync/apply/secret rotation, related UI
-- [ ] Delete Agent HTTP API (`/api/agent/v1/*`) and its router/deps-only paths
-- [ ] Delete owner/admin JSON API routers that UI no longer needs (`/api/sources`, `/api/sync`, `/api/calendars`, `/api/caldav-info`, …)
-- [ ] Delete tests that only covered dropped surfaces
-- [ ] Delete leftover `services/` transaction-script modules replaced by application
-- [ ] Grep-clean: no `webhook` kind, no agent REST mounts, no Google OAuth fields
-- [ ] Suite green (smaller, focused on kept product)
+- [x] Delete webhook kind, `/api/webhooks`, webhook sync/apply/secret rotation, related UI
+- [x] Delete Agent HTTP API (`/api/agent/v1/*`) and its router/deps-only paths
+- [x] Delete owner/admin JSON API routers that UI no longer needs (`/api/sources`, `/api/sync`, `/api/calendars`, `/api/caldav-info`, …)
+- [x] Delete tests that only covered dropped surfaces
+- [x] Delete leftover `services/` transaction-script modules replaced by application
+- [x] Grep-clean: no `webhook` kind, no agent REST mounts, no Google OAuth fields
+- [x] Suite green (smaller, focused on kept product)
 
 ## Phase 8 — Rebuild test pyramid
 

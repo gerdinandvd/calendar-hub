@@ -1,4 +1,4 @@
-"""Timeouts, parse errors, a stopped calendar, process stop, and a failed ETag retry."""
+"""Timeouts, stopped Radicale, and failed ETag retries on ICS sync."""
 
 import logging
 import re
@@ -10,24 +10,22 @@ from tests.helpers import (
     Feed,
     close_feed_server,
     create_ics_source,
-    create_webhook_source,
     event_path,
     make_calendar,
     make_event,
-    send_webhook,
     source_mappings,
     source_state,
     start_feed_server,
     trigger_sync,
-    webhook_payload,
-    webhook_secret,
 )
 
+from app.adapters.http_feed import HttpFeedFetcher
+from app.adapters.radicale import RadicaleCalendarStore
+from app.adapters.sync.coordinator import SAVE_MESSAGE
 from app.i18n import english
-from app.radicale.client import RadicaleClient
-from app.sync.apply import SAVE_MESSAGE
-from app.sync.ics import TIMEOUT_MESSAGE
-from app.sync.runner import PROCESS_STOPPED, stop_runs, wait_for
+from app.main import bind_calendar_store, bind_feed_fetcher
+
+TIMEOUT_MESSAGE = "sentence.feed_timeout"
 
 
 class _Store:
@@ -103,11 +101,11 @@ def _handler(store: _Store) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-def _serve(store: _Store) -> tuple[ThreadingHTTPServer, RadicaleClient]:
+def _serve(store: _Store) -> tuple[ThreadingHTTPServer, RadicaleCalendarStore]:
     server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(store))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = server.server_address[1]
-    client = RadicaleClient(
+    client = RadicaleCalendarStore(
         f"http://127.0.0.1:{port}", "internal-account-name", "secret"
     )
     return server, client
@@ -118,35 +116,31 @@ def _close_server(server: ThreadingHTTPServer) -> None:
     server.server_close()
 
 
-def _closed_client() -> RadicaleClient:
+def _closed_client() -> RadicaleCalendarStore:
     probe = socket.socket()
     probe.bind(("127.0.0.1", 0))
     port = probe.getsockname()[1]
     probe.close()
-    return RadicaleClient(f"http://127.0.0.1:{port}", "internal-account-name", "secret")
+    return RadicaleCalendarStore(
+        f"http://127.0.0.1:{port}", "internal-account-name", "secret"
+    )
 
 
-def _swap(client, radicale: RadicaleClient) -> None:
-    from app.main import bind_calendar_store
-
-    bind_calendar_store(client.app, radicale)
-
-
-def _sync_row(client, source_id: str) -> dict:
-    found = client.get("/api/sync").json()["sources"]
-    return next(item for item in found if item["id"] == source_id)
+def _sync_row(client, source_id: str):
+    found = client.app.state.ics_sync_service.list_sync_status()
+    return next(item for item in found if item.id == source_id)
 
 
 def _assert_visible(client, source_id: str, name: str, message: str, caplog) -> None:
     row = _sync_row(client, source_id)
-    assert row["name"] == name
-    assert row["last_error_message"] == message
-    assert row["last_error_at"]
+    assert row.name == name
+    assert row.last_error_message == message
+    assert row.last_error_at
     page = client.get("/sync")
     assert page.status_code == 200
     assert name in page.text
     assert english(message) in page.text
-    assert row["last_error_at"] in page.text
+    assert row.last_error_at in page.text
     assert "Traceback" not in page.text
     assert "Traceback" not in caplog.text
     assert f"source_id={source_id}" in caplog.text
@@ -162,8 +156,8 @@ def test_ics_timeout_does_not_fail_another_source(
     try:
         feed.bodies["/ok.ics"] = make_calendar(*make_event("keep"))
         steady = create_ics_source(client, f"{base}/ok.ics", name="Steady")
-        assert trigger_sync(client, steady["id"]).status_code == 202
-        assert wait_for(client.app.state.engine, steady["id"]) == "ok"
+        trigger_sync(client, steady["id"])
+        assert client.app.state.coordinator.wait_for(steady["id"]) == "ok"
         before = source_state(client.app.state.engine, steady["id"])
         synced = source_mappings(client.app.state.engine, steady["id"])[0][
             "last_synced_at"
@@ -171,9 +165,6 @@ def test_ics_timeout_does_not_fail_another_source(
         slow = create_ics_source(client, f"{base}/slow.ics", name="Slow")
         feed.hold = threading.Event()
         monkeypatch.setenv("HUB_ICS_TIMEOUT", "0.2")
-        from app.adapters.http_feed import HttpFeedFetcher
-        from app.main import bind_feed_fetcher
-
         bind_feed_fetcher(
             client.app,
             HttpFeedFetcher(
@@ -181,8 +172,8 @@ def test_ics_timeout_does_not_fail_another_source(
                 host_addresses=lambda _host: ["127.0.0.1"],
             ),
         )
-        assert trigger_sync(client, slow["id"]).status_code == 202
-        assert wait_for(client.app.state.engine, slow["id"], timeout=3) == "error"
+        trigger_sync(client, slow["id"])
+        assert client.app.state.coordinator.wait_for(slow["id"], timeout=3) == "error"
         failed = source_state(client.app.state.engine, slow["id"])
         assert failed["last_error_message"] == TIMEOUT_MESSAGE
         assert failed["last_success_at"] is None
@@ -194,8 +185,8 @@ def test_ics_timeout_does_not_fail_another_source(
             source_mappings(client.app.state.engine, steady["id"])[0]["last_synced_at"]
             == synced
         )
-        assert _sync_row(client, slow["id"])["status"] == "error"
-        assert _sync_row(client, steady["id"])["status"] == "ok"
+        assert _sync_row(client, slow["id"]).status == "error"
+        assert _sync_row(client, steady["id"]).status == "ok"
         assert len(fake.events) == 1
     finally:
         if feed.hold is not None:
@@ -212,19 +203,19 @@ def test_stopped_radicale_on_ics_is_a_sentence_without_a_status(
     try:
         feed.default = make_calendar(*make_event("keep"))
         created = create_ics_source(client, f"{base}/feed.ics", name="Down feed")
-        assert trigger_sync(client, created["id"]).status_code == 202
-        assert wait_for(client.app.state.engine, created["id"]) == "ok"
+        trigger_sync(client, created["id"])
+        assert client.app.state.coordinator.wait_for(created["id"]) == "ok"
         before = source_state(client.app.state.engine, created["id"])
         synced = source_mappings(client.app.state.engine, created["id"])[0][
             "last_synced_at"
         ]
         saved = dict(fake.events)
-        _swap(client, _closed_client())
+        bind_calendar_store(client.app, _closed_client())
         feed.etag = '"again"'
         feed.default = make_calendar(*make_event("keep"), *make_event("next"))
         with caplog.at_level(logging.INFO, logger="app"):
-            assert trigger_sync(client, created["id"]).status_code == 202
-            assert wait_for(client.app.state.engine, created["id"]) == "error"
+            trigger_sync(client, created["id"])
+            assert client.app.state.coordinator.wait_for(created["id"]) == "error"
         failed = source_state(client.app.state.engine, created["id"])
         assert failed["last_error_message"] == SAVE_MESSAGE
         assert "status=" not in failed["last_error_message"]
@@ -242,87 +233,6 @@ def test_stopped_radicale_on_ics_is_a_sentence_without_a_status(
         close_feed_server(server)
 
 
-def test_stopped_radicale_on_webhook_keeps_the_event(
-    hub_client, fake_radicale, caplog
-) -> None:
-    client, fake = hub_client, fake_radicale
-    created = create_webhook_source(client, "Hook")
-    secret = webhook_secret(client.app.state.engine, created["id"])
-    assert (
-        send_webhook(client, created["id"], secret, webhook_payload()).status_code
-        == 200
-    )
-    success = source_state(client.app.state.engine, created["id"])
-    synced = source_mappings(client.app.state.engine, created["id"])[0][
-        "last_synced_at"
-    ]
-    saved = dict(fake.events)
-    _swap(client, _closed_client())
-    with caplog.at_level(logging.INFO, logger="app"):
-        refused = send_webhook(
-            client,
-            created["id"],
-            secret,
-            webhook_payload(id="extra", summary="Extra"),
-        )
-    assert refused.status_code == 500
-    assert refused.json()["detail"] == english(SAVE_MESSAGE)
-    assert "Traceback" not in refused.text
-    failed = source_state(client.app.state.engine, created["id"])
-    assert failed["last_error_message"] == SAVE_MESSAGE
-    assert failed["last_success_at"] == success["last_success_at"]
-    rows = source_mappings(client.app.state.engine, created["id"])
-    assert [row["external_id"] for row in rows] == ["ext-1"]
-    assert rows[0]["last_synced_at"] == synced
-    assert fake.events == saved
-    assert "status=none" in caplog.text
-    assert re.search(r"status=\d{3}", caplog.text) is None
-
-
-def test_webhook_process_stop_keeps_the_event(hub_client, fake_radicale) -> None:
-    client, fake = hub_client, fake_radicale
-    try:
-        created = create_webhook_source(client, "Hook")
-        secret = webhook_secret(client.app.state.engine, created["id"])
-        assert (
-            send_webhook(client, created["id"], secret, webhook_payload()).status_code
-            == 200
-        )
-        synced = source_mappings(client.app.state.engine, created["id"])[0][
-            "last_synced_at"
-        ]
-        kept = dict(fake.events)
-        gate = threading.Event()
-        fake.block_put = gate
-        box: dict = {}
-
-        def send() -> None:
-            box["response"] = send_webhook(
-                client,
-                created["id"],
-                secret,
-                webhook_payload(id="extra", summary="Extra"),
-            )
-
-        thread = threading.Thread(target=send)
-        thread.start()
-        assert fake.put_started.wait(2)
-        stop_runs(client.app.state.engine, timeout=0.05)
-        gate.set()
-        thread.join(2)
-        assert box["response"].status_code == 500
-        assert box["response"].json()["detail"] == english(PROCESS_STOPPED)
-        for path, body in kept.items():
-            assert fake.events[path] == body
-        assert (
-            source_mappings(client.app.state.engine, created["id"])[0]["last_synced_at"]
-            == synced
-        )
-    finally:
-        if fake.block_put is not None:
-            fake.block_put.set()
-
-
 def test_failed_etag_retry_on_ics_keeps_the_first_write(
     hub_client, fake_radicale, caplog
 ) -> None:
@@ -333,20 +243,20 @@ def test_failed_etag_retry_on_ics_keeps_the_first_write(
     try:
         feed.default = make_calendar(*make_event("keep"))
         created = create_ics_source(client, f"{base}/feed.ics", name="Feed")
-        assert trigger_sync(client, created["id"]).status_code == 202
-        assert wait_for(client.app.state.engine, created["id"]) == "ok"
+        trigger_sync(client, created["id"])
+        assert client.app.state.coordinator.wait_for(created["id"]) == "ok"
         before = source_state(client.app.state.engine, created["id"])
         synced = source_mappings(client.app.state.engine, created["id"])[0][
             "last_synced_at"
         ]
         store = _Store(fake.events, accept=1)
         caldav, radicale = _serve(store)
-        _swap(client, radicale)
+        bind_calendar_store(client.app, radicale)
         feed.etag = '"next"'
         feed.default = make_calendar(*make_event("added"), *make_event("blocked"))
         with caplog.at_level(logging.INFO, logger="app"):
-            assert trigger_sync(client, created["id"]).status_code == 202
-            assert wait_for(client.app.state.engine, created["id"]) == "error"
+            trigger_sync(client, created["id"])
+            assert client.app.state.coordinator.wait_for(created["id"]) == "error"
         failed = source_state(client.app.state.engine, created["id"])
         assert failed["last_error_message"] == SAVE_MESSAGE
         assert failed["cursor"] == before["cursor"]
@@ -370,46 +280,3 @@ def test_failed_etag_retry_on_ics_keeps_the_first_write(
         if caldav is not None:
             _close_server(caldav)
         close_feed_server(server)
-
-
-def test_failed_etag_retry_on_webhook_keeps_the_event(
-    hub_client, fake_radicale, caplog
-) -> None:
-    client, fake = hub_client, fake_radicale
-    caldav = None
-    try:
-        created = create_webhook_source(client, "Hook")
-        secret = webhook_secret(client.app.state.engine, created["id"])
-        assert (
-            send_webhook(client, created["id"], secret, webhook_payload()).status_code
-            == 200
-        )
-        success = source_state(client.app.state.engine, created["id"])
-        synced = source_mappings(client.app.state.engine, created["id"])[0][
-            "last_synced_at"
-        ]
-        store = _Store(fake.events, accept=0)
-        caldav, radicale = _serve(store)
-        _swap(client, radicale)
-        with caplog.at_level(logging.INFO, logger="app"):
-            refused = send_webhook(
-                client,
-                created["id"],
-                secret,
-                webhook_payload(id="extra", summary="Extra"),
-            )
-        assert refused.status_code == 500
-        assert refused.json()["detail"] == english(SAVE_MESSAGE)
-        assert "Traceback" not in refused.text
-        failed = source_state(client.app.state.engine, created["id"])
-        assert failed["last_success_at"] == success["last_success_at"]
-        rows = source_mappings(client.app.state.engine, created["id"])
-        assert [row["external_id"] for row in rows] == ["ext-1"]
-        assert rows[0]["last_synced_at"] == synced
-        assert store.puts == 0
-        assert store.deletes == []
-        assert "radicale_error method=PUT status=500" in caplog.text
-        assert "Traceback" not in caplog.text
-    finally:
-        if caldav is not None:
-            _close_server(caldav)

@@ -5,40 +5,22 @@ from urllib.parse import parse_qs
 from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse
 
-from app.services.sources import (
-    DEFAULT_POLL_SECONDS,
-    SourceFailure,
-    get_source,
-)
-from app.services.sources import (
-    list_sources as legacy_list_sources,
-)
-from app.services.sources.prepare import poll_from_form
-from app.services.sources.present import endpoint_url
+from app.domain.sources import DEFAULT_POLL_SECONDS, validate_poll_seconds
 from app.ui.render import _page, _render, _sentence, _sync_rows, _t
-from app.ui.source_errors import view_as_dict
+from app.ui.source_errors import SourceFailure, make_field_failure, view_as_dict
 
 
 def _listed_sources(request: Request) -> list[dict]:
-    """Private/ICS from application; webhook rows still via legacy until Phase 7."""
-
-    modern = [
+    return [
         view_as_dict(item) for item in request.app.state.source_service.list_sources()
     ]
-    seen = {item["id"] for item in modern}
-    legacy = [
-        item
-        for item in legacy_list_sources(request.app.state.engine)
-        if item["kind"] == "webhook" and item["id"] not in seen
-    ]
-    return modern + legacy
 
 
 def _find_source(request: Request, source_id: str) -> dict | None:
     found = request.app.state.source_service.get_source(source_id)
-    if found is not None:
-        return view_as_dict(found)
-    return get_source(request.app.state.engine, source_id)
+    if found is None:
+        return None
+    return view_as_dict(found)
 
 
 def _form_page(
@@ -48,12 +30,9 @@ def _form_page(
     draft: dict,
     errors: dict[str, str],
     kind: str = "",
-    webhook: dict | None = None,
 ) -> HTMLResponse:
     translate = _t(request)
-    context = _form_context(
-        mode, draft, errors, kind=kind, webhook=webhook, translate=translate
-    )
+    context = _form_context(mode, draft, errors, kind=kind, translate=translate)
     return _page(request, "source_page.html", context)
 
 
@@ -78,17 +57,11 @@ def _form_context(
     errors: dict[str, str],
     *,
     kind: str = "",
-    webhook: dict | None = None,
     translate,
 ) -> dict:
     editing = mode == "edit"
-    webhook_mode = mode == "webhook"
     ics_mode = mode == "ics"
-    if webhook_mode:
-        title = translate("action.add_webhook")
-        action = "/sources?kind=webhook"
-        kind_code = "webhook"
-    elif ics_mode:
+    if ics_mode:
         title = translate("action.add_ics")
         action = "/sources?kind=ics"
         kind_code = "ics"
@@ -111,8 +84,6 @@ def _form_context(
         "ics": ics_mode or (editing and kind == "ics"),
         "draft": draft,
         "errors": errors,
-        "webhook_url": "" if webhook is None else webhook["url"],
-        "webhook_secret": "",
         "source_id": draft["id"],
         "error": "",
         "workplace": False,
@@ -121,17 +92,7 @@ def _form_context(
         "notice": "",
         "banner": "",
         "sync_error": "",
-        "replaced": False,
     }
-
-
-def _created_workspace(request: Request, source_id: str, secret: str) -> HTMLResponse:
-    response = _source_main(request, source_id, webhook_secret=secret)
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["HX-Retarget"] = "main"
-    response.headers["HX-Reswap"] = "innerHTML"
-    response.headers["HX-Replace-Url"] = f"/sources/{source_id}"
-    return response
 
 
 def _saved(request: Request, source_id: str) -> HTMLResponse:
@@ -154,8 +115,6 @@ def _source_main(
     banner: str = "",
     saved: bool = False,
     notice: str = "",
-    webhook_secret: str = "",
-    replaced: bool = False,
 ) -> HTMLResponse:
     found = _find_source(request, source_id)
     if found is None:
@@ -169,8 +128,6 @@ def _source_main(
             banner=banner,
             saved=saved,
             notice=notice,
-            webhook_secret=webhook_secret,
-            replaced=replaced,
         ),
     )
 
@@ -182,15 +139,12 @@ def _edit_context(
     banner: str = "",
     saved: bool = False,
     notice: str = "",
-    webhook_secret: str = "",
-    replaced: bool = False,
 ) -> dict:
     context = _form_context(
         "edit",
         _draft(found["name"], found["timezone"], found["id"], source=found),
         _blank_errors(),
         kind=found["kind"],
-        webhook=_webhook_view(found),
         translate=_t(request),
     )
     context["heading"] = found["name"]
@@ -200,37 +154,11 @@ def _edit_context(
     context["saved"] = saved
     context["notice"] = _sentence(request, notice) if notice else ""
     context["banner"] = _sentence(request, banner) if banner else ""
-    context["webhook_secret"] = webhook_secret
-    context["replaced"] = replaced
     row = next(
         (item for item in _sync_rows(request) if item["id"] == found["id"]), None
     )
     context["sync_error"] = "" if row is None else (row.get("last_error_message") or "")
     return context
-
-
-def _secret_panel(
-    request: Request, source_id: str, secret: str, *, replaced: bool = False
-) -> HTMLResponse:
-    response = _panel(request, source_id, secret, "", replaced=replaced)
-    response.headers["Cache-Control"] = "no-store"
-    return response
-
-
-def _panel(
-    request: Request, source_id: str, secret: str, error: str, *, replaced: bool = False
-) -> HTMLResponse:
-    return _render(
-        request,
-        "webhook_panel.html",
-        {
-            "webhook_url": endpoint_url(source_id),
-            "webhook_secret": secret,
-            "source_id": source_id,
-            "error": _sentence(request, error),
-            "replaced": replaced,
-        },
-    )
 
 
 def _sources_panel(request: Request, error: str) -> HTMLResponse:
@@ -310,16 +238,12 @@ def _errors(failure: SourceFailure, request: Request) -> dict[str, str]:
 
 
 def _create_mode(kind: str) -> str:
-    if kind == "webhook":
-        return "webhook"
     if kind == "ics":
         return "ics"
     return "create"
 
 
 def _chosen_kind(kind: str) -> str:
-    if kind == "webhook":
-        return "webhook"
     if kind == "ics":
         return "ics"
     return "private"
@@ -333,6 +257,16 @@ def _kind_values(
     return {}, None
 
 
+def _poll_from_form(raw: str) -> int | SourceFailure:
+    text = raw.strip()
+    if not text.isdigit():
+        return make_field_failure("poll_seconds", "sentence.poll")
+    parsed = int(text)
+    if validate_poll_seconds(parsed) is not None:
+        return make_field_failure("poll_seconds", "sentence.poll")
+    return parsed
+
+
 def _ics_values(
     form: dict[str, str], *, create: bool
 ) -> tuple[dict, SourceFailure | None]:
@@ -340,7 +274,7 @@ def _ics_values(
     if create and raw_poll.strip() == "":
         poll: int | SourceFailure = DEFAULT_POLL_SECONDS
     else:
-        poll = poll_from_form(raw_poll)
+        poll = _poll_from_form(raw_poll)
     if isinstance(poll, SourceFailure):
         return {}, poll
     header = form.get("ics_authorization_header", "").strip()
@@ -353,12 +287,6 @@ def _ics_values(
     if not create:
         values["clear_ics_authorization"] = form.get("clear_ics_authorization") == "1"
     return values, None
-
-
-def _webhook_view(found: dict) -> dict | None:
-    if found["kind"] != "webhook":
-        return None
-    return {"url": endpoint_url(found["id"])}
 
 
 def _redirect(url: str) -> HTMLResponse:

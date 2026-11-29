@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from datetime import datetime
 
-from app.radicale.client import RadicaleError
+from app.domain.errors import CalendarStoreError
 
 
 class FakeRadicale:
@@ -24,7 +24,7 @@ class FakeRadicale:
     def create_collection(self, path: str, display_name: str, color: str) -> None:
         self.calls.append(("create", path, display_name, color))
         if self.fail_create:
-            raise RadicaleError("The calendar could not be saved.")
+            raise CalendarStoreError("The calendar could not be saved.")
 
     def update_properties(self, path: str, display_name: str, color: str) -> None:
         self.calls.append(("proppatch", path, display_name, color))
@@ -45,7 +45,7 @@ class FakeRadicale:
             if self.fail_put or (
                 self.fail_after is not None and len(puts) > self.fail_after
             ):
-                raise RadicaleError("The calendar could not be saved.")
+                raise CalendarStoreError("The calendar could not be saved.")
             self.events[path] = body
 
     def delete_event(self, path: str) -> None:

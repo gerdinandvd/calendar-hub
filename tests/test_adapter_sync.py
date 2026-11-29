@@ -99,12 +99,3 @@ def test_stop_all_signals_background_work(tmp_path: Path) -> None:
         assert coordinator.is_stopping() is False
     finally:
         engine.dispose()
-
-
-def test_module_globals_removed_from_runner() -> None:
-    import app.sync.runner as runner
-
-    for name in ("_GUARD", "_SLOTS", "_INFLIGHT", "_STOP", "_FINAL"):
-        assert not hasattr(runner, name)
-    assert hasattr(runner, "get_coordinator")
-    assert hasattr(runner, "set_coordinator")
