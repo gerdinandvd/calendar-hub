@@ -1,4 +1,4 @@
-"""Smoke imports for ports protocols."""
+"""Layer-2 smoke imports for ports protocols."""
 
 from app import ports
 from app.ports import (

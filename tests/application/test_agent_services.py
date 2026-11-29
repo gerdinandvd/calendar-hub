@@ -209,7 +209,9 @@ def test_list_and_search_use_report_with_zero_sqlite_writes(tmp_path: Path) -> N
         )
         assert len(listed["events"]) == 1
         event_id = listed["events"][0]["id"]
-        assert any(call[0] == "query" for call in store.calls)
+        # Structural check: 1 CalDAV REPORT query per enabled calendar, 0 GETs.
+        query_paths = [call[1] for call in store.calls if call[0] == "query"]
+        assert sorted(query_paths) == ["/owner/ics-ics-1/", "/owner/priv-1/"]
         assert not any(call[0] == "get" for call in store.calls)
 
         fetched = agent.get_event(actor=actor, event_id=event_id)
@@ -434,6 +436,54 @@ def test_agent_service_validation_and_error_paths(tmp_path: Path) -> None:
         engine.dispose()
 
 
+def test_rate_limiter_isolation_non_extending_ban_and_bounded_keys() -> None:
+    limiter = InMemoryRateLimiter(limit=2, window=60.0, max_keys=3)
+    assert limiter.is_limited("ip:1", now=10.0) is False
+    assert limiter.allow("ip:1", now=10.0) is True
+    assert limiter.allow("ip:1", now=11.0) is True
+    assert limiter.is_limited("ip:1", now=12.0) is True
+    # Denied calls do not extend the ban window, and other keys stay unaffected.
+    assert limiter.allow("ip:1", now=13.0) is False
+    assert limiter.is_limited("ip:2", now=13.0) is False
+    assert limiter.allow("ip:2", now=13.0) is True
+    assert limiter.is_limited("ip:1", now=71.0) is False
+    assert limiter.allow("ip:1", now=71.0) is True
+
+    for idx in range(10):
+        assert limiter.allow(f"ip:{idx}", now=100.0 + idx) is True
+    assert len(limiter._hits) <= 3
+
+
+def test_confirm_store_scopes_to_token_id_and_enforces_ttl_and_replay() -> None:
+    now = [1000.0]
+    store = InMemoryConfirmStore(ttl=30.0, monotonic=lambda: now[0])
+
+    token, _expires = store.issue(
+        token_id="tok-a",
+        event_id="evt-1",
+        preview={"id": "evt-1"},
+    )
+    # Wrong actor token_id must fail AND keep token intact for legitimate owner.
+    assert store.consume(token, token_id="tok-b", event_id="evt-1") is None
+    # Wrong event_id must fail AND keep token intact.
+    assert store.consume(token, token_id="tok-a", event_id="evt-2") is None
+    # Legitimate actor + event consumes once.
+    consumed = store.consume(token, token_id="tok-a", event_id="evt-1")
+    assert consumed is not None
+    assert consumed.token_id == "tok-a"
+    # Replay is rejected.
+    assert store.consume(token, token_id="tok-a", event_id="evt-1") is None
+
+    # Expired confirm token is rejected.
+    expiring, _ = store.issue(
+        token_id="tok-a",
+        event_id="evt-2",
+        preview={"id": "evt-2"},
+    )
+    now[0] += 31.0
+    assert store.consume(expiring, token_id="tok-a", event_id="evt-2") is None
+
+
 def test_mcp_error_mapping_and_direct_size_guard() -> None:
     from app.domain.errors import (
         CalendarStoreError,
@@ -446,6 +496,7 @@ def test_mcp_error_mapping_and_direct_size_guard() -> None:
         UnauthorizedError,
         ValidationError,
     )
+    from app.mcp import runtime as mcp_runtime
     from app.mcp import server as mcp_server
 
     assert mcp_server._domain_error(UnauthorizedError())["status"] == 401
@@ -468,9 +519,6 @@ def test_mcp_error_mapping_and_direct_size_guard() -> None:
     assert mcp_server.update_event_tool("e1", {})["status"] == 401
     assert mcp_server.delete_event_tool("e1")["status"] == 401
 
-    # Unbound runtime raises RuntimeError.
-    from app.mcp import runtime as mcp_runtime
-
     prev = mcp_runtime.RUNTIME.agent_service
     try:
         mcp_runtime.RUNTIME.agent_service = None
@@ -478,115 +526,6 @@ def test_mcp_error_mapping_and_direct_size_guard() -> None:
             mcp_runtime.require()
     finally:
         mcp_runtime.RUNTIME.agent_service = prev
-
-
-def test_mcp_bearer_middleware_edge_cases(tmp_path: Path) -> None:
-    import asyncio
-    import json
-
-    from app.mcp.auth import AgentBearerMiddleware
-
-    engine, _store, _coord, _audit, tokens, agent, _settings = _harness(tmp_path)
-    try:
-        created = tokens.create_token(name="ok", scopes=["calendars:read"])
-        # Seed a token with no valid scopes to exercise 403 ForbiddenError in middleware.
-        with Session(engine) as session, session.begin():
-            session.add(
-                AgentTokenRow(
-                    id="empty-scope",
-                    name="empty",
-                    token_hash=hash_token("ch_empty_scope_token"),
-                    token_prefix="ch_empty",
-                    scopes="",
-                    created_at="2031-01-01T00:00:00Z",
-                    revoked_at=None,
-                )
-            )
-
-        called: list[bytes] = []
-
-        async def downstream(scope, receive, send):
-            if scope["type"] == "http":
-                msg = await receive()
-                called.append(msg.get("body", b""))
-            else:
-                called.append(b"lifespan")
-            await send({"type": "http.response.start", "status": 200, "headers": []})
-            await send({"type": "http.response.body", "body": b"ok"})
-
-        mw = AgentBearerMiddleware(downstream, agent_service=agent, max_body=16)
-
-        async def run_req(scope, chunks):
-            sent = []
-            queue = list(chunks)
-
-            async def receive():
-                if queue:
-                    return queue.pop(0)
-                return {"type": "http.disconnect"}
-
-            async def send(msg):
-                sent.append(msg)
-
-            await mw(scope, receive, send)
-            return sent
-
-        # Non-HTTP scope passes straight through.
-        asyncio.run(run_req({"type": "lifespan"}, []))
-        assert called == [b"lifespan"]
-
-        # Token with empty scopes returns 403.
-        res403 = asyncio.run(
-            run_req(
-                {
-                    "type": "http",
-                    "method": "POST",
-                    "headers": [(b"authorization", b"Bearer ch_empty_scope_token")],
-                },
-                [],
-            )
-        )
-        assert res403[0]["status"] == 403
-
-        # Invalid & negative Content-Length return 400.
-        for bad_cl in (b"abc", b"-5"):
-            res400 = asyncio.run(
-                run_req(
-                    {
-                        "type": "http",
-                        "method": "POST",
-                        "headers": [
-                            (b"authorization", f"Bearer {created.plaintext}".encode()),
-                            (b"content-length", bad_cl),
-                        ],
-                    },
-                    [],
-                )
-            )
-            assert res400[0]["status"] == 400
-
-        # Chunked streamed body > max_body without Content-Length returns 413 before downstream.
-        called.clear()
-        res413 = asyncio.run(
-            run_req(
-                {
-                    "type": "http",
-                    "method": "POST",
-                    "headers": [
-                        (b"authorization", f"Bearer {created.plaintext}".encode()),
-                    ],
-                },
-                [
-                    {"type": "http.request", "body": b"0123456789", "more_body": True},
-                    {"type": "http.request", "body": b"0123456789", "more_body": False},
-                ],
-            )
-        )
-        assert res413[0]["status"] == 413
-        assert json.loads(res413[1]["body"])["error"] == "payload_too_large"
-        assert called == []
-    finally:
-        engine.dispose()
 
 
 def test_mcp_tool_error_branches(

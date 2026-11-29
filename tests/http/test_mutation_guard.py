@@ -90,10 +90,17 @@ def test_unexpected_error_hides_cause_and_traceback(
     assert "SecretTitle" not in caplog.text
 
 
-def test_api_not_found_is_json_without_cors(tmp_path: Path, monkeypatch) -> None:
+def test_api_not_found_is_json_without_cors_and_mcp_is_guard_exempt(
+    tmp_path: Path, monkeypatch
+) -> None:
     with _client(tmp_path, monkeypatch) as client:
         response = client.get("/api/missing")
-    assert response.status_code == 404
-    assert response.json()["error"] == "not_found"
-    assert "Traceback" not in response.text
-    assert "access-control-allow-origin" not in response.headers
+        assert response.status_code == 404
+        assert response.json()["error"] == "not_found"
+        assert "Traceback" not in response.text
+        assert "access-control-allow-origin" not in response.headers
+
+        # MCP bypasses MutationGuard (no HX-Request required) and hits bearer auth (401).
+        mcp = client.post("/mcp/", content=b"{}")
+        assert mcp.status_code == 401
+        assert mcp.json()["error"] == "unauthorized"

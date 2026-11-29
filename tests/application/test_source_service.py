@@ -1,31 +1,27 @@
-"""Layer-1 domain source rules and Layer-2 SourceService private lifecycle."""
+"""Layer-2 SourceService lifecycle tests (private and ICS sources)."""
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from tests.fakes import FakeRadicale
 
+from app.adapters.crypto import AesGcmCipher
 from app.adapters.sqlite import SqliteUnitOfWork, initialize_schema
 from app.application.sources import SourceService
 from app.config import Settings
 from app.domain.errors import (
     CalendarStoreError,
     CapacityError,
-    ConfigurationError,
     ConflictError,
     NotFoundError,
+    SecretKeyError,
     ValidationError,
-)
-from app.domain.sources import (
-    collection_url,
-    private_collection_path,
-    require_owner_and_host,
-    validate_private_create,
-    validate_private_update,
 )
 from app.domain.types import SyncStatus
 
@@ -53,7 +49,7 @@ class FakeAudit:
 
 def _settings(**overrides) -> Settings:
     values = {
-        "sqlite_path": __import__("pathlib").Path("hub.sqlite"),
+        "sqlite_path": Path("hub.sqlite"),
         "host": "localhost:8443",
         "user": "owner",
         "radicale_url": "http://radicale:5232",
@@ -83,42 +79,6 @@ def _service(
         settings=_settings(),
     )
     return service, fake, audit
-
-
-def test_validate_private_create_rejects_blank_name() -> None:
-    with pytest.raises(ValidationError) as raised:
-        validate_private_create("  ", None, True)
-    assert raised.value.fields["name"] == "empty_name"
-
-
-def test_validate_private_create_rejects_bad_timezone() -> None:
-    with pytest.raises(ValidationError) as raised:
-        validate_private_create("Home", "Not/AZone", True)
-    assert raised.value.fields["timezone"] == "invalid_timezone"
-
-
-def test_validate_private_update_rejects_blank_name() -> None:
-    with pytest.raises(ValidationError) as raised:
-        validate_private_update("", None, None)
-    assert raised.value.fields["name"] == "empty_name"
-
-
-def test_private_collection_path_and_url() -> None:
-    path = private_collection_path("owner", "abc-123")
-    assert path == "/owner/abc-123/"
-    assert collection_url("localhost:8443", path) == (
-        "https://localhost:8443/radicale/owner/abc-123/"
-    )
-
-
-def test_require_owner_and_host() -> None:
-    assert require_owner_and_host("owner", "host") == ("owner", "host")
-    with pytest.raises(ConfigurationError) as raised:
-        require_owner_and_host("", "host")
-    assert raised.value.code == "owner_not_configured"
-    with pytest.raises(ConfigurationError) as raised:
-        require_owner_and_host("owner", "")
-    assert raised.value.code == "host_not_configured"
 
 
 def test_create_list_get_private_source(db_engine: Engine) -> None:
@@ -255,10 +215,6 @@ def test_private_sync_status_is_na(db_engine: Engine) -> None:
 def test_ics_source_lifecycle_create_update_toggle_and_delete(
     db_engine: Engine,
 ) -> None:
-    import base64
-
-    from app.adapters.crypto import AesGcmCipher
-
     initialize_schema(db_engine)
     key = base64.urlsafe_b64encode(b"calendar-hub-local-dev-key-32b!!").decode()
     fake = FakeRadicale()
@@ -331,8 +287,6 @@ def test_ics_source_lifecycle_create_update_toggle_and_delete(
         audit=FakeAudit(),
         settings=_settings(secret_key=""),
     )
-    from app.domain.errors import SecretKeyError
-
     with pytest.raises(SecretKeyError):
         no_cipher.create_ics(
             name="NeedsKey",

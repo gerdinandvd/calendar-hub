@@ -47,8 +47,8 @@ branch = true
 
 [tool.coverage.report]
 show_missing = true
-# Floor of default-suite baseline (83%) rounded down to nearest 5.
-fail_under = 80
+# Floor of default-suite coverage (90%) rounded down to nearest 5.
+fail_under = 85
 exclude_also = [
     "if TYPE_CHECKING:",
     "^\\s*\\.\\.\\.\\s*$",

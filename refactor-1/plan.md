@@ -82,12 +82,12 @@ Do not redesign the pyramid yet. Make the current suite editable during the move
 
 Per [test-pyramid.md](test-pyramid.md):
 
-- [ ] Grow layer-1 domain tests (secrets, expand edge cases, snapshot plan, opaque ids, SSRF helpers)
-- [ ] Add layer-2 adapter/application tests (REPORT, coordinator, FK cascade, token repo)
-- [ ] Shrink layer-3 to thin HTMX/MCP contracts; strip brittle HTML/JS/prose assertions
-- [ ] Trim Docker E2E; keep ACL, internal-account bypass variants, restore
-- [ ] Coverage floor still meaningful on `app/` for the default suite
-- [ ] Default `pytest` green and faster than pre-refactor baseline
+- [x] Grow layer-1 domain tests (secrets, expand edge cases, snapshot plan, opaque ids, SSRF helpers)
+- [x] Add layer-2 adapter/application tests (REPORT, coordinator, FK cascade, token repo)
+- [x] Shrink layer-3 to thin HTMX/MCP contracts; strip brittle HTML/JS/prose assertions
+- [x] Trim Docker E2E; keep ACL, internal-account bypass variants, restore
+- [x] Coverage floor still meaningful on `app/` for the default suite
+- [x] Default `pytest` green and faster than pre-refactor baseline
 
 ## Phase 9 — Deploy hardening + E2E
 

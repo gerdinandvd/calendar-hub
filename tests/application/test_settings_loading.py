@@ -75,15 +75,9 @@ def test_create_app_stores_settings(monkeypatch, tmp_path) -> None:
         "HUB_SECRET_KEY",
         "Y2FsZW5kYXItaHViLWxvY2FsLWRldi1rZXktMzJiISE=",
     )
-    from fastapi.testclient import TestClient
-
     from app.main import create_app
 
-    client = TestClient(create_app())
-    client.__enter__()
-    try:
-        assert client.app.state.settings.user == "owner"
-        assert client.app.state.settings.sqlite_path == tmp_path / "hub.sqlite"
-        assert client.app.state.settings.radicale_internal_user == "internal"
-    finally:
-        client.__exit__(None, None, None)
+    app = create_app()
+    assert app.state.settings.user == "owner"
+    assert app.state.settings.sqlite_path == tmp_path / "hub.sqlite"
+    assert app.state.settings.radicale_internal_user == "internal"

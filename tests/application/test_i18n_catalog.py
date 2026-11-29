@@ -1,20 +1,15 @@
-"""Catalog keys, English API text, and stored sentences."""
+"""Layer-2 i18n catalog and sentence rendering checks."""
 
-from app.adapters.sync.coordinator import (
-    CAPACITY_MESSAGE,
-    PROCESS_STOPPED,
-    SAVE_MESSAGE,
-)
 from app.i18n import EN, english, present
 
 _CODES = (
-    SAVE_MESSAGE,
-    CAPACITY_MESSAGE,
+    "sentence.event_saved",
+    "sentence.capacity",
     "sentence.feed_fetch",
     "sentence.feed_timeout",
     "sentence.feed_size",
     "sentence.feed_read",
-    PROCESS_STOPPED,
+    "sentence.process_stopped",
     "sentence.not_found",
     "sentence.sync_unused",
     "sentence.sync_off",

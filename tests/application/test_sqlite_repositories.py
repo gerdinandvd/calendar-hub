@@ -1,0 +1,180 @@
+"""Layer-2 tests for the SQLite adapter: schema, FK cascade, repositories."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from sqlalchemy import inspect, text
+
+from app.adapters.sqlite import SqliteUnitOfWork, initialize_schema, make_sqlite_engine
+from app.domain.errors import ConflictError
+from app.domain.types import (
+    AgentTokenRecord,
+    EventMappingRecord,
+    SourceKind,
+    SourceRecord,
+    SyncStateRecord,
+    SyncStatus,
+)
+
+
+def _source(source_id: str = "src-1", name: str | None = None) -> SourceRecord:
+    return SourceRecord(
+        id=source_id,
+        kind=SourceKind.ICS,
+        name=name or f"Calendar {source_id}",
+        color="#1a73e8",
+        collection_path=f"/owner/ics-{source_id}/",
+        enabled=True,
+        timezone="UTC",
+        created_at="2026-01-01T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z",
+        poll_seconds=300,
+        ics_url="https://example.com/feed.ics",
+        ics_allow_http=False,
+    )
+
+
+def test_engine_enables_foreign_keys_and_fresh_schema(tmp_path: Path) -> None:
+    engine = make_sqlite_engine(tmp_path / "hub.sqlite")
+    try:
+        with engine.connect() as connection:
+            assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+        initialize_schema(engine)
+        inspector = inspect(engine)
+        source_cols = {col["name"] for col in inspector.get_columns("sources")}
+        secret_cols = {col["name"] for col in inspector.get_columns("source_secrets")}
+        assert "google_calendar_id" not in source_cols
+        assert "webhook_secret" not in secret_cols
+        assert "oauth_refresh_token" not in secret_cols
+        assert "ics_authorization_header" in secret_cols
+        fks = inspector.get_foreign_keys("event_mappings")
+        assert any(
+            fk["referred_table"] == "sources"
+            and (
+                fk.get("options", {}).get("ondelete") == "CASCADE"
+                or "CASCADE" in str(fk).upper()
+            )
+            for fk in fks
+        )
+    finally:
+        engine.dispose()
+
+
+def test_source_delete_cascades_children(db_engine) -> None:
+    uow = SqliteUnitOfWork(db_engine)
+    with uow.begin() as tx:
+        tx.sources.add(_source("src-1"))
+        tx.sync_states.add(SyncStateRecord(source_id="src-1", status=SyncStatus.IDLE))
+        tx.secrets.set_ics_authorization("src-1", "cipher-text")
+        tx.mappings.remember("src-1", "ext-1", "uid-1", "v1", "2026-01-01T00:00:00Z")
+    with uow.begin() as tx:
+        tx.sources.delete("src-1")
+    with db_engine.connect() as connection:
+        for table in ("sources", "sync_states", "source_secrets", "event_mappings"):
+            assert (
+                connection.execute(text(f"SELECT count(*) FROM {table}")).scalar() == 0
+            )
+
+
+def test_source_secret_and_uow_conflict_repositories(db_engine) -> None:
+    uow = SqliteUnitOfWork(db_engine)
+    with uow.begin() as tx:
+        tx.sources.add(_source("src-1", name="Unique"))
+        tx.secrets.set_ics_authorization("src-1", "cipher-1")
+        tx.secrets.set_ics_authorization("src-1", "cipher-2")
+
+    with uow.begin() as tx:
+        assert tx.sources.count() == 1
+        found = tx.sources.get_by_name("Unique")
+        assert found is not None and found.id == "src-1"
+        assert tx.secrets.get_ics_authorization("src-1") == "cipher-2"
+        tx.sources.save(replace(found, name="Renamed"))
+        tx.secrets.set_ics_authorization("src-1", None)
+
+    with uow.begin() as tx:
+        assert tx.sources.get_by_name("Renamed") is not None
+        assert tx.secrets.get_ics_authorization("src-1") is None
+
+    with pytest.raises(ConflictError):
+        with uow.begin() as tx:
+            tx.sources.add(_source("src-2", name="Renamed"))
+
+
+def test_mapping_remember_and_batch_are_idempotent(db_engine) -> None:
+    uow = SqliteUnitOfWork(db_engine)
+    with uow.begin() as tx:
+        tx.sources.add(_source("src-2"))
+        mid = tx.mappings.remember(
+            "src-2", "ext-1", "uid-1", "v1", "2026-01-01T00:00:00Z"
+        )
+        tx.mappings.remember_delete(mid, "2026-01-02T00:00:00Z")
+        same_id = tx.mappings.remember(
+            "src-2", "ext-1", "uid-1", "v2", "2026-01-03T00:00:00Z"
+        )
+        assert same_id == mid
+
+    with uow.begin() as tx:
+        rows = tx.mappings.list_for_source("src-2")
+        assert len(rows) == 1
+        assert rows[0].external_version == "v2"
+        assert rows[0].deleted_at is None
+
+        tx.mappings.remember_batch(
+            [
+                EventMappingRecord(
+                    id=mid,
+                    source_id="src-2",
+                    external_id="ext-1",
+                    ical_uid="uid-1",
+                    external_version="v3",
+                    last_synced_at="2026-01-04T00:00:00Z",
+                ),
+                EventMappingRecord(
+                    id="map-2",
+                    source_id="src-2",
+                    external_id="ext-2",
+                    ical_uid="uid-2",
+                    external_version="v1",
+                    last_synced_at="2026-01-04T00:00:00Z",
+                ),
+            ]
+        )
+
+    with uow.begin() as tx:
+        assert len(tx.mappings.list_live("src-2")) == 2
+        row1 = tx.mappings.get_by_external("src-2", "ext-1")
+        assert row1 is not None and row1.external_version == "v3"
+        tx.mappings.remember_delete_batch(["map-2"], "2026-01-05T00:00:00Z")
+        assert len(tx.mappings.list_live("src-2")) == 1
+        deleted = tx.mappings.get_by_external("src-2", "ext-2")
+        assert deleted is not None and deleted.deleted_at == "2026-01-05T00:00:00Z"
+
+
+def test_token_repository_stores_hash_lists_and_revokes(db_engine) -> None:
+    uow = SqliteUnitOfWork(db_engine)
+    tok = AgentTokenRecord(
+        id="tok-1",
+        name="Agent",
+        token_hash="sha256-hash-only",
+        token_prefix="ch_abc",
+        scopes=frozenset({"calendars:read", "calendars:write"}),
+        created_at="2026-01-01T00:00:00Z",
+    )
+    with uow.begin() as tx:
+        tx.tokens.add(tok)
+
+    with uow.begin() as tx:
+        by_hash = tx.tokens.get_by_hash("sha256-hash-only")
+        assert by_hash is not None
+        assert by_hash.id == "tok-1"
+        assert by_hash.scopes == frozenset({"calendars:read", "calendars:write"})
+        assert [row.id for row in tx.tokens.list_all()] == ["tok-1"]
+        tx.tokens.save(replace(by_hash, revoked_at="2026-01-02T00:00:00Z"))
+
+    with uow.begin() as tx:
+        revoked = tx.tokens.get("tok-1")
+        assert revoked is not None
+        assert revoked.revoked_at == "2026-01-02T00:00:00Z"
