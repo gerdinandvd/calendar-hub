@@ -78,14 +78,18 @@ flowchart TB
 app/
   domain/          # Zero imports of FastAPI, SQLAlchemy, http.client, os.environ
   ports/           # typing.Protocol interfaces only
-  application/     # Use-cases depending on domain + ports
+  application/     # Use-cases depending on domain + ports + config
   adapters/
     sqlite/        # ORM, UnitOfWork, repos, fresh schema
     radicale/      # CalendarStore (REPORT, multiget, pooling)
     http_feed/     # Bounded ICS FeedFetcher + SSRF policy
-    ui/            # HTMX/Jinja routes and templates
-    mcp/           # MCP ASGI + tool wiring
+    sync/          # Injectable SyncCoordinator + background Scheduler
     crypto/        # AES-GCM for outbound ICS Authorization only
+    system.py      # Clock, AuditLogger, RateLimiter, ConfirmStore
+  ui/              # HTMX/Jinja routes (templates and static assets in app/admin/)
+  mcp/             # MCP ASGI + Bearer middleware + tool wiring
+  api/routers/     # Health check JSON endpoint (/api/health)
+  access.py        # MutationGuard (Origin, Sec-Fetch-Site, HX-Request) + security headers
   config.py        # Frozen Settings loaded once at boot
   main.py          # Composition root
 ```
@@ -165,7 +169,7 @@ Rules:
 5. **Secrets**: PATs hashed; ICS Authorization encrypted (AES-GCM); webhook crypto paths removed; `HUB_SECRET_KEY` only where needed; per-compose-service env scoping (not full `.env` in every container).
 6. **Tokens UI**: one-time plaintext reveal with `Cache-Control: no-store`.
 7. **Expansion DoS**: restrict RRULE `FREQ` for expansion; bound iteration / distant DTSTART.
-8. **Security headers** at edge (frame denial, nosniff, referrer policy; CSP tightened as inline HTMX handlers move).
+8. **Security headers** at edge and app (`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and strict `Content-Security-Policy` with `script-src 'self'` after moving inline JS handlers to static `/app.js`).
 
 ## Explicit non-goals
 
