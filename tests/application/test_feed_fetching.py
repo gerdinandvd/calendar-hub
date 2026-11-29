@@ -108,6 +108,25 @@ def test_ssrf_same_origin_for_auth_and_resolve_and_check() -> None:
     with pytest.raises(ValueError, match="blocked host"):
         resolve_and_check("err.example", resolver=_boom)
 
+    # Explicit private host allowlist only applies to the named host and rejects non-IPs.
+    assert resolve_and_check(
+        "host.docker.internal",
+        resolver=lambda _h: ["172.17.0.1"],
+        allow_private_hosts=frozenset({"host.docker.internal"}),
+    ) == ["172.17.0.1"]
+    with pytest.raises(ValueError, match="blocked host"):
+        resolve_and_check(
+            "other.internal",
+            resolver=lambda _h: ["172.17.0.1"],
+            allow_private_hosts=frozenset({"host.docker.internal"}),
+        )
+    with pytest.raises(ValueError, match="blocked host"):
+        resolve_and_check(
+            "host.docker.internal",
+            resolver=lambda _h: ["not-an-ip"],
+            allow_private_hosts=frozenset({"host.docker.internal"}),
+        )
+
 
 def test_fetcher_rejects_redirect_to_blocked_ip_and_scheme_change(
     monkeypatch: pytest.MonkeyPatch,

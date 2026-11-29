@@ -34,7 +34,6 @@ def _compose(env_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
 def _write_env(path: Path) -> None:
     overrides = {
         "HUB_HTTPS_PORT": str(PORT),
-        "HUB_ENV_FILE": path.resolve().as_posix(),
         "LITESTREAM_REPLICA_URL": "file:///replica/hub",
         "KOPIA_REPOSITORY": "filesystem",
         "KOPIA_REPO_PATH": "/repo",
@@ -309,8 +308,8 @@ def test_restore_exercise_brings_back_source_and_event(tmp_path: Path) -> None:
             [
                 "run",
                 "--rm",
-                "--env-file",
-                str(env_path),
+                "-e",
+                f"LITESTREAM_REPLICA_URL={values['LITESTREAM_REPLICA_URL']}",
                 "-v",
                 f"{PROJECT}_hub-data:/data",
                 "-v",
@@ -333,8 +332,12 @@ def test_restore_exercise_brings_back_source_and_event(tmp_path: Path) -> None:
                 "--rm",
                 "--hostname",
                 "backup",
-                "--env-file",
-                str(env_path),
+                "-e",
+                f"KOPIA_PASSWORD={values['KOPIA_PASSWORD']}",
+                "-e",
+                f"KOPIA_REPOSITORY={values['KOPIA_REPOSITORY']}",
+                "-e",
+                f"KOPIA_REPO_PATH={values['KOPIA_REPO_PATH']}",
                 "-e",
                 "KOPIA_CACHE_DIRECTORY=/cache",
                 "-e",

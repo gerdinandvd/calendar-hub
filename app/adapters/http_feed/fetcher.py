@@ -30,12 +30,16 @@ class HttpFeedFetcher:
         max_bytes: int = MAX_BYTES,
         resolver: Callable[[str], list[str]] | None = None,
         host_addresses: Callable[[str], list[str]] | None = None,
+        allow_private_hosts: frozenset[str] = frozenset(),
     ) -> None:
         self.default_timeout = default_timeout
         self.max_bytes = max_bytes
         self._resolver = resolver
         # host_addresses bypasses SSRF (tests only). Production leaves this None.
         self._host_addresses = host_addresses
+        self._allow_private_hosts = frozenset(
+            host.strip().lower() for host in allow_private_hosts if host.strip()
+        )
 
     def fetch(
         self,
@@ -107,7 +111,11 @@ class HttpFeedFetcher:
             if self._host_addresses is not None:
                 addresses = self._host_addresses(parsed.hostname)
             else:
-                addresses = resolve_and_check(parsed.hostname, resolver=self._resolver)
+                addresses = resolve_and_check(
+                    parsed.hostname,
+                    resolver=self._resolver,
+                    allow_private_hosts=self._allow_private_hosts,
+                )
         except ValueError as exc:
             raise FeedFetchError("feed_fetch") from exc
         target = parsed.path or "/"

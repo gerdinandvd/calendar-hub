@@ -95,7 +95,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.audit = audit
     cipher = AesGcmCipher(settings.secret_key) if settings.secret_key else None
     app.state.cipher = cipher
-    feed_fetcher = HttpFeedFetcher(default_timeout=settings.ics_timeout)
+    feed_fetcher = HttpFeedFetcher(
+        default_timeout=settings.ics_timeout,
+        allow_private_hosts=settings.ics_allow_hosts,
+    )
     app.state.feed_fetcher = feed_fetcher
     calendar_store = RadicaleCalendarStore(
         base_url=settings.radicale_url,
