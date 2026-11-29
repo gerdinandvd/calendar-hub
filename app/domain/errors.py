@@ -1,5 +1,9 @@
 """Typed domain errors. No HTTP status codes and no i18n catalog keys."""
 
+from __future__ import annotations
+
+from collections.abc import Mapping
+
 
 class DomainError(Exception):
     """Base for all domain failures."""
@@ -12,13 +16,46 @@ class NotFoundError(DomainError):
 class ValidationError(DomainError):
     """Input failed a domain rule."""
 
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        code: str = "",
+        fields: Mapping[str, str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.fields = dict(fields or {})
+
 
 class ConflictError(DomainError):
     """The change conflicts with current state."""
 
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        field: str = "",
+        code: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.field = field
+        self.code = code
+
 
 class CapacityError(DomainError):
     """A capacity limit would be exceeded."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        code: str = "max_sources",
+        limit: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.limit = limit
 
 
 class ForbiddenError(DomainError):
@@ -48,6 +85,10 @@ class FeedFetchError(DomainError):
 class CalendarStoreError(DomainError):
     """The calendar store could not complete a change."""
 
+    def __init__(self, message: str = "", *, operation: str = "") -> None:
+        super().__init__(message)
+        self.operation = operation
+
 
 class SyncBusyError(DomainError):
     """Another sync holds this source and the caller chose not to wait."""
@@ -59,3 +100,11 @@ class SyncStoppedError(DomainError):
 
 class SecretKeyError(DomainError):
     """HUB_SECRET_KEY is missing or not a 32-byte url-safe base64 key."""
+
+
+class ConfigurationError(DomainError):
+    """Required process configuration is missing or invalid."""
+
+    def __init__(self, message: str = "", *, code: str = "") -> None:
+        super().__init__(message)
+        self.code = code

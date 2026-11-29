@@ -9,11 +9,36 @@ from app.services.sources import (
     DEFAULT_POLL_SECONDS,
     SourceFailure,
     get_source,
-    list_sources,
+)
+from app.services.sources import (
+    list_sources as legacy_list_sources,
 )
 from app.services.sources.prepare import poll_from_form
 from app.services.sources.present import endpoint_url
 from app.ui.render import _page, _render, _sentence, _sync_rows, _t
+from app.ui.source_errors import view_as_dict
+
+
+def _listed_sources(request: Request) -> list[dict]:
+    """Private/ICS from application; webhook rows still via legacy until Phase 7."""
+
+    modern = [
+        view_as_dict(item) for item in request.app.state.source_service.list_sources()
+    ]
+    seen = {item["id"] for item in modern}
+    legacy = [
+        item
+        for item in legacy_list_sources(request.app.state.engine)
+        if item["kind"] == "webhook" and item["id"] not in seen
+    ]
+    return modern + legacy
+
+
+def _find_source(request: Request, source_id: str) -> dict | None:
+    found = request.app.state.source_service.get_source(source_id)
+    if found is not None:
+        return view_as_dict(found)
+    return get_source(request.app.state.engine, source_id)
 
 
 def _form_page(
@@ -132,7 +157,7 @@ def _source_main(
     webhook_secret: str = "",
     replaced: bool = False,
 ) -> HTMLResponse:
-    found = get_source(request.app.state.engine, source_id)
+    found = _find_source(request, source_id)
     if found is None:
         raise HTTPException(status_code=404)
     return _render(
@@ -213,7 +238,7 @@ def _sources_panel(request: Request, error: str) -> HTMLResponse:
         request,
         "sources_panel.html",
         {
-            "sources": list_sources(request.app.state.engine),
+            "sources": _listed_sources(request),
             "error": _sentence(request, error),
         },
     )

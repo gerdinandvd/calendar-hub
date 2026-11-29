@@ -127,10 +127,9 @@ def _closed_client() -> RadicaleClient:
 
 
 def _swap(client, radicale: RadicaleClient) -> None:
-    client.app.state.radicale = radicale
-    scheduler = getattr(client.app.state, "scheduler", None)
-    if scheduler is not None:
-        scheduler.radicale = radicale
+    from app.main import bind_calendar_store
+
+    bind_calendar_store(client.app, radicale)
 
 
 def _sync_row(client, source_id: str) -> dict:

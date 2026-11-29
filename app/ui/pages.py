@@ -1,8 +1,9 @@
-"""HTML pages. Mutations go through the shared application services."""
+"""HTML pages. Mutations go through application use-cases (and legacy for ICS/webhook)."""
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 
+from app.domain.errors import DomainError, NotFoundError
 from app.services.agent import (
     AgentError,
     create_token,
@@ -13,11 +14,8 @@ from app.services.sources import (
     SourceFailure,
     create_source,
     delete_source,
-    get_source,
-    list_sources,
     update_source,
 )
-from app.services.sources.present import build_caldav_info
 from app.services.sources.sync_ops import start_sync
 from app.services.sources.webhook import rotate_webhook_secret
 from app.ui.render import (
@@ -29,6 +27,7 @@ from app.ui.render import (
     _sync_rows,
     _t,
 )
+from app.ui.source_errors import domain_to_failure
 from app.ui.source_views import (
     _after_mutation,
     _blank_errors,
@@ -38,10 +37,12 @@ from app.ui.source_views import (
     _draft,
     _edit_context,
     _errors,
+    _find_source,
     _form,
     _form_fragment,
     _form_page,
     _kind_values,
+    _listed_sources,
     _panel,
     _redirect,
     _saved,
@@ -53,17 +54,37 @@ from app.ui.source_views import (
 router = APIRouter()
 
 
+def _service(request: Request):
+    return request.app.state.source_service
+
+
+def _caldav_context(request: Request) -> dict:
+    info = _service(request).build_caldav_info()
+    return {
+        "host": info.host,
+        "username": info.username,
+        "collections": [
+            {
+                "name": item.name,
+                "url": item.url,
+                "color": item.color,
+                "color_name": item.color_name,
+            }
+            for item in info.collections
+        ],
+    }
+
+
 @router.get("/")
 def home(request: Request) -> HTMLResponse:
-    engine = request.app.state.engine
     translate = _t(request)
     return _page(
         request,
         "home.html",
         {
             "title": translate("brand"),
-            "sources": list_sources(engine),
-            "caldav": build_caldav_info(engine),
+            "sources": _listed_sources(request),
+            "caldav": _caldav_context(request),
             "notice": "",
         },
     )
@@ -76,7 +97,7 @@ def sources_page(request: Request) -> HTMLResponse:
         "sources.html",
         {
             "title": _t(request)("nav.sources"),
-            "sources": list_sources(request.app.state.engine),
+            "sources": _listed_sources(request),
             "error": "",
         },
     )
@@ -109,6 +130,24 @@ async def create_source_page(request: Request, kind: str = "private") -> HTMLRes
             ),
             errors=_errors(extra_error, request),
         )
+    if chosen == "private":
+        try:
+            result = _service(request).create_private(
+                name=form.get("name", ""),
+                timezone_name=None,
+                enabled=True,
+            )
+        except DomainError as exc:
+            failure = domain_to_failure(exc)
+            return _form_fragment(
+                request,
+                mode=mode,
+                draft=_draft(
+                    form.get("name", ""), "Europe/Amsterdam", form=form, kind=chosen
+                ),
+                errors=_errors(failure, request),
+            )
+        return _redirect(f"/sources/{result.id}")
     result = create_source(
         request.app.state.engine,
         request.app.state.radicale,
@@ -137,7 +176,7 @@ async def create_source_page(request: Request, kind: str = "private") -> HTMLRes
 
 @router.get("/sources/{source_id}")
 def edit_source_page(source_id: str, request: Request) -> HTMLResponse:
-    found = get_source(request.app.state.engine, source_id)
+    found = _find_source(request, source_id)
     if found is None:
         raise HTTPException(status_code=404)
     return _page(request, "source_page.html", _edit_context(request, found))
@@ -146,9 +185,34 @@ def edit_source_page(source_id: str, request: Request) -> HTMLResponse:
 @router.post("/sources/{source_id}")
 async def update_source_page(source_id: str, request: Request) -> HTMLResponse:
     form = await _form(request)
-    found = get_source(request.app.state.engine, source_id)
+    found = _find_source(request, source_id)
     if found is None:
         raise HTTPException(status_code=404)
+    if found["kind"] == "private":
+        try:
+            _service(request).update_private(
+                source_id,
+                name=form.get("name", ""),
+                timezone_name=form.get("timezone", ""),
+            )
+        except NotFoundError:
+            raise HTTPException(status_code=404) from None
+        except DomainError as exc:
+            failure = domain_to_failure(exc)
+            return _form_fragment(
+                request,
+                mode="edit",
+                draft=_draft(
+                    form.get("name", ""),
+                    form.get("timezone", ""),
+                    source_id,
+                    form=form,
+                    source=found,
+                ),
+                errors=_errors(failure, request),
+                kind=found["kind"],
+            )
+        return _saved(request, source_id)
     extra, extra_error = _kind_values(form, found["kind"], create=False)
     if isinstance(extra_error, SourceFailure):
         return _form_fragment(
@@ -197,6 +261,17 @@ async def set_enabled(source_id: str, request: Request) -> HTMLResponse:
     raw = form.get("enabled", "")
     if raw not in {"0", "1"}:
         return _after_mutation(request, source_id, "sentence.enabled")
+    found = _find_source(request, source_id)
+    if found is None:
+        raise HTTPException(status_code=404)
+    if found["kind"] == "private":
+        try:
+            _service(request).set_enabled(source_id, enabled=raw == "1")
+        except NotFoundError:
+            raise HTTPException(status_code=404) from None
+        except DomainError as exc:
+            return _after_mutation(request, source_id, domain_to_failure(exc).detail)
+        return _after_mutation(request, source_id, "")
     result = update_source(
         request.app.state.engine,
         request.app.state.radicale,
@@ -213,16 +288,45 @@ async def set_enabled(source_id: str, request: Request) -> HTMLResponse:
 @router.post("/sources/{source_id}/delete")
 async def delete_source_page(source_id: str, request: Request) -> HTMLResponse:
     form = await _form(request)
-    result = delete_source(
-        request.app.state.engine,
-        request.app.state.radicale,
-        source_id,
-        confirm=form.get("confirm") == "true",
-    )
-    if isinstance(result, SourceFailure):
-        if result.status == 404:
-            raise HTTPException(status_code=404)
-        return _after_mutation(request, source_id, result.detail)
+    found = _find_source(request, source_id)
+    if found is None:
+        raise HTTPException(status_code=404)
+    confirm = form.get("confirm") == "true"
+    if found["kind"] in {"private", "ics"}:
+        # ICS delete also goes through application once private path is proven;
+        # until Phase 5 ICS lifecycle lands, delete private via application and
+        # ICS via the same delete_source port path for cascade consistency.
+        if found["kind"] == "private":
+            try:
+                _service(request).delete_source(source_id, confirm=confirm)
+            except NotFoundError:
+                raise HTTPException(status_code=404) from None
+            except DomainError as exc:
+                return _after_mutation(
+                    request, source_id, domain_to_failure(exc).detail
+                )
+        else:
+            result = delete_source(
+                request.app.state.engine,
+                request.app.state.radicale,
+                source_id,
+                confirm=confirm,
+            )
+            if isinstance(result, SourceFailure):
+                if result.status == 404:
+                    raise HTTPException(status_code=404)
+                return _after_mutation(request, source_id, result.detail)
+    else:
+        result = delete_source(
+            request.app.state.engine,
+            request.app.state.radicale,
+            source_id,
+            confirm=confirm,
+        )
+        if isinstance(result, SourceFailure):
+            if result.status == 404:
+                raise HTTPException(status_code=404)
+            return _after_mutation(request, source_id, result.detail)
     if request.query_params.get("view", "") == "source":
         return _redirect("/sources")
     return _sources_panel(request, "")
@@ -267,7 +371,7 @@ def calendars_page(request: Request) -> HTMLResponse:
         "calendars.html",
         {
             "title": _t(request)("nav.calendars"),
-            "calendars": list_sources(request.app.state.engine),
+            "calendars": _listed_sources(request),
         },
     )
 

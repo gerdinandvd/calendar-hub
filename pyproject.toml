@@ -174,7 +174,7 @@ type = "layers"
 layers = [
     "app.main",
     "app.api | app.ui | app.mcp",
-    "app.services | app.health | app.i18n",
+    "app.application | app.services | app.health | app.i18n",
     "app.sync",
     "app.adapters | app.radicale | app.db",
     "app.ports | app.config",
@@ -199,6 +199,7 @@ forbidden_modules = [
     "app.api",
     "app.ui",
     "app.mcp",
+    "app.application",
     "app.services",
     "app.health",
     "app.i18n",
@@ -225,6 +226,7 @@ forbidden_modules = [
     "app.api",
     "app.ui",
     "app.mcp",
+    "app.application",
     "app.services",
     "app.health",
     "app.i18n",
@@ -250,6 +252,7 @@ forbidden_modules = [
     "app.api",
     "app.ui",
     "app.mcp",
+    "app.application",
     "app.services",
     "app.health",
     "app.i18n",
@@ -263,6 +266,39 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
+name = "Application imports domain, ports, and config only"
+type = "forbidden"
+source_modules = ["app.application"]
+forbidden_modules = [
+    "app.main",
+    "app.api",
+    "app.ui",
+    "app.mcp",
+    "app.services",
+    "app.health",
+    "app.i18n",
+    "app.sync",
+    "app.adapters",
+    "app.radicale",
+    "app.db",
+    "app.secrets",
+    "app.log",
+    "app.access",
+    "fastapi",
+    "sqlalchemy",
+    "http",
+    "os",
+]
+# Settings may use os; application must not import os/http/frameworks directly.
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "UI must not import the owner JSON API"
+type = "forbidden"
+source_modules = ["app.ui"]
+forbidden_modules = ["app.api"]
+
+[[tool.importlinter.contracts]]
 name = "Adapters must not import presentation"
 type = "forbidden"
 source_modules = ["app.adapters"]
@@ -271,6 +307,7 @@ forbidden_modules = [
     "app.api",
     "app.ui",
     "app.mcp",
+    "app.application",
     "app.services",
     "fastapi",
 ]

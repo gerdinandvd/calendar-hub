@@ -1,6 +1,6 @@
 """Control-plane tables. Events stay in Radicale, not in SQLite."""
 
-from sqlalchemy import Index, Integer, String, UniqueConstraint
+from sqlalchemy import ForeignKey, Index, Integer, String, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -33,7 +33,11 @@ class SourceSecret(Base):
 
     __tablename__ = "source_secrets"
 
-    source_id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_id: Mapped[str] = mapped_column(
+        String,
+        ForeignKey("sources.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
     webhook_secret: Mapped[str | None] = mapped_column(String, nullable=True)
     oauth_refresh_token: Mapped[str | None] = mapped_column(String, nullable=True)
     oauth_access_token: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -51,7 +55,11 @@ class EventMapping(Base):
     )
 
     id: Mapped[str] = mapped_column(String, primary_key=True)
-    source_id: Mapped[str] = mapped_column(String, nullable=False)
+    source_id: Mapped[str] = mapped_column(
+        String,
+        ForeignKey("sources.id", ondelete="CASCADE"),
+        nullable=False,
+    )
     external_id: Mapped[str] = mapped_column(String, nullable=False)
     ical_uid: Mapped[str] = mapped_column(String, nullable=False)
     external_version: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -64,7 +72,11 @@ class SyncState(Base):
 
     __tablename__ = "sync_states"
 
-    source_id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_id: Mapped[str] = mapped_column(
+        String,
+        ForeignKey("sources.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
     status: Mapped[str] = mapped_column(String, nullable=False)
     cursor: Mapped[str | None] = mapped_column(String, nullable=True)
     last_started_at: Mapped[str | None] = mapped_column(String, nullable=True)

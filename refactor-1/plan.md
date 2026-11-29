@@ -42,11 +42,11 @@ Do not redesign the pyramid yet. Make the current suite editable during the move
 
 ## Phase 4 — Vertical slice: private sources + Admin UI
 
-- [ ] Application use-cases for private source create/update/delete/list/enable
-- [ ] HTMX UI routes call application only (no direct db/radicale imports)
-- [ ] Remove dependence on owner JSON API for these flows (or stop using those routers in UI)
-- [ ] CalDAV collection path conventions and rights unchanged for private
-- [ ] Suite green for private lifecycle tests
+- [x] Application use-cases for private source create/update/delete/list/enable
+- [x] HTMX UI routes call application only (no direct db/radicale imports)
+- [x] Remove dependence on owner JSON API for these flows (or stop using those routers in UI)
+- [x] CalDAV collection path conventions and rights unchanged for private
+- [x] Suite green for private lifecycle tests
 
 ## Phase 5 — Vertical slice: ICS sync
 

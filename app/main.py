@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 
 from fastapi import FastAPI
 
@@ -18,6 +18,7 @@ from app.api.routers.health import router as health_router
 from app.api.routers.sources import router as sources_router
 from app.api.routers.sync import router as sync_router
 from app.api.routers.webhooks import router as webhooks_router
+from app.application.sources import SourceService
 from app.config import Settings
 from app.db.models import Base
 from app.health import Heartbeat
@@ -26,6 +27,7 @@ from app.mcp.auth import AgentBearerMiddleware
 from app.mcp.runtime import bind as bind_mcp
 from app.mcp.server import build_mcp_app
 from app.mcp.server import mcp as mcp_server
+from app.ports.calendar_store import CalendarStore
 from app.radicale.client import RadicaleClient
 from app.services.agent import ConfirmStore
 from app.services.agent.query import ensure_mapping_uid_index
@@ -61,12 +63,26 @@ class _McpMount:
 _mcp_mount = _McpMount()
 
 
+def bind_calendar_store(app: FastAPI, store: CalendarStore) -> None:
+    """Keep calendar store, scheduler, and SourceService pointing at the same store."""
+
+    app.state.calendar_store = store
+    app.state.radicale = store
+    scheduler = getattr(app.state, "scheduler", None)
+    if scheduler is not None:
+        scheduler.radicale = store
+    service = getattr(app.state, "source_service", None)
+    if service is not None:
+        service.rebind_store(store)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
     engine = make_sqlite_engine(settings.sqlite_path)
     app.state.engine = engine
-    app.state.uow = SqliteUnitOfWork(engine)
+    uow = SqliteUnitOfWork(engine)
+    app.state.uow = uow
     clock = SystemClock()
     audit = StructuredAuditLogger()
     app.state.clock = clock
@@ -82,6 +98,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.calendar_store = calendar_store
     app.state.radicale = calendar_store
+    app.state.source_service = SourceService(
+        uow=cast(Any, uow),
+        calendar_store=calendar_store,
+        clock=clock,
+        audit=audit,
+        settings=settings,
+    )
     coordinator = InProcessSyncCoordinator(engine=engine, clock=clock, audit=audit)
     app.state.coordinator = coordinator
     set_coordinator(coordinator)
