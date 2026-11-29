@@ -9,9 +9,10 @@ from fastapi.testclient import TestClient
 from sqlalchemy.engine import Engine
 from tests.fakes import FakeRadicale
 
+from app.adapters.http_feed import HttpFeedFetcher
 from app.db.models import Base
 from app.db.session import make_engine
-from app.main import bind_calendar_store, create_app
+from app.main import bind_calendar_store, bind_feed_fetcher, create_app
 from app.mcp.runtime import bind as bind_mcp
 
 SECRET_KEY = base64.urlsafe_b64encode(b"calendar-hub-local-dev-key-32b!!").decode()
@@ -47,6 +48,13 @@ def hub_client(
     client.__enter__()
     client.app.state.scheduler.pause()
     bind_calendar_store(client.app, fake_radicale)
+    bind_feed_fetcher(
+        client.app,
+        HttpFeedFetcher(
+            default_timeout=client.app.state.settings.ics_timeout,
+            host_addresses=lambda _host: ["127.0.0.1"],
+        ),
+    )
     bind_mcp(client.app.state.engine, fake_radicale, client.app.state.agent_confirms)
     try:
         yield client

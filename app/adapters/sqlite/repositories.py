@@ -188,22 +188,18 @@ class SqliteMappingRepository:
         )
         return None if row is None else _mapping_record(row)
 
-    def get_by_uid(self, source_id: str, ical_uid: str) -> EventMappingRecord | None:
-        row = self._session.scalar(
-            select(EventMappingRow).where(
-                EventMappingRow.source_id == source_id,
-                EventMappingRow.ical_uid == ical_uid,
-                EventMappingRow.deleted_at.is_(None),
-            )
-        )
-        return None if row is None else _mapping_record(row)
-
     def list_live(self, source_id: str) -> list[EventMappingRecord]:
         rows = self._session.scalars(
             select(EventMappingRow).where(
                 EventMappingRow.source_id == source_id,
                 EventMappingRow.deleted_at.is_(None),
             )
+        ).all()
+        return [_mapping_record(row) for row in rows]
+
+    def list_for_source(self, source_id: str) -> list[EventMappingRecord]:
+        rows = self._session.scalars(
+            select(EventMappingRow).where(EventMappingRow.source_id == source_id)
         ).all()
         return [_mapping_record(row) for row in rows]
 
@@ -247,19 +243,51 @@ class SqliteMappingRepository:
         row = self._session.get(EventMappingRow, mapping_id)
         if row is not None:
             row.deleted_at = when
+            row.last_synced_at = when
+
+    def remember_delete_batch(self, mapping_ids: list[str], when: str) -> None:
+        if not mapping_ids:
+            return
+        rows = self._session.scalars(
+            select(EventMappingRow).where(EventMappingRow.id.in_(mapping_ids))
+        ).all()
+        for row in rows:
+            row.deleted_at = when
+            row.last_synced_at = when
 
     def remember_batch(self, mappings: list[EventMappingRecord]) -> None:
+        if not mappings:
+            return
+        source_ids = {mapping.source_id for mapping in mappings}
+        existing: dict[tuple[str, str], EventMappingRow] = {}
+        for source_id in source_ids:
+            rows = self._session.scalars(
+                select(EventMappingRow).where(EventMappingRow.source_id == source_id)
+            ).all()
+            for row in rows:
+                existing[(row.source_id, row.external_id)] = row
         for mapping in mappings:
-            self.remember(
-                mapping.source_id,
-                mapping.external_id,
-                mapping.ical_uid,
-                mapping.external_version or "",
-                mapping.last_synced_at or "",
-                mapping_id=mapping.id,
-            )
-            if mapping.deleted_at is not None:
-                self.remember_delete(mapping.id, mapping.deleted_at)
+            key = (mapping.source_id, mapping.external_id)
+            row = existing.get(key)
+            when = mapping.last_synced_at or ""
+            if row is None:
+                mid = mapping.id or str(uuid.uuid4())
+                self._session.add(
+                    EventMappingRow(
+                        id=mid,
+                        source_id=mapping.source_id,
+                        external_id=mapping.external_id,
+                        ical_uid=mapping.ical_uid,
+                        external_version=mapping.external_version or "",
+                        last_synced_at=when,
+                        deleted_at=mapping.deleted_at,
+                    )
+                )
+                continue
+            row.ical_uid = mapping.ical_uid
+            row.external_version = mapping.external_version or ""
+            row.last_synced_at = when
+            row.deleted_at = mapping.deleted_at
 
 
 class SqliteSyncStateRepository:

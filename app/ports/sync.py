@@ -6,7 +6,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import Protocol
 
-from app.domain.types import RunStats
+from app.domain.types import ImportResult, RunStats
 
 
 class SyncCoordinator(Protocol):
@@ -23,7 +23,7 @@ class SyncCoordinator(Protocol):
         source_id: str,
         *,
         actor: str,
-        work: Callable[[], RunStats],
+        work: Callable[[], ImportResult | RunStats],
     ) -> None:
         """Mark running and continue work on a background thread."""
         ...
@@ -33,7 +33,7 @@ class SyncCoordinator(Protocol):
         source_id: str,
         *,
         actor: str,
-        work: Callable[[], RunStats],
+        work: Callable[[], ImportResult | RunStats],
         wait: bool = True,
     ) -> RunStats:
         """Run work under the source slot and return stats."""

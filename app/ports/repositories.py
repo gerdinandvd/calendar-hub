@@ -30,15 +30,15 @@ class SourceRepository(Protocol):
 
 
 class MappingRepository(Protocol):
+    """ICS external-id reconciliation only. Not used for agent event identity."""
+
     def get_by_external(
         self, source_id: str, external_id: str
     ) -> EventMappingRecord | None: ...
 
-    def get_by_uid(
-        self, source_id: str, ical_uid: str
-    ) -> EventMappingRecord | None: ...
-
     def list_live(self, source_id: str) -> list[EventMappingRecord]: ...
+
+    def list_for_source(self, source_id: str) -> list[EventMappingRecord]: ...
 
     def remember(
         self,
@@ -52,6 +52,8 @@ class MappingRepository(Protocol):
     ) -> str: ...
 
     def remember_delete(self, mapping_id: str, when: str) -> None: ...
+
+    def remember_delete_batch(self, mapping_ids: list[str], when: str) -> None: ...
 
     def remember_batch(self, mappings: list[EventMappingRecord]) -> None: ...
 

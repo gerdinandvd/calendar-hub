@@ -50,12 +50,12 @@ Do not redesign the pyramid yet. Make the current suite editable during the move
 
 ## Phase 5 — Vertical slice: ICS sync
 
-- [ ] Pure `plan_snapshot` / feed meta decisions in domain; apply via ports
-- [ ] ICS import, scheduler tick, manual sync, fail-safe, capacity, shutdown
-- [ ] `EventMapping` used **only** for ICS external id reconciliation
-- [ ] Deterministic or pre-persisted `ical_uid` so PUT-then-remember cannot duplicate
-- [ ] Parallel write path respects stop/cancel; batch mapping writes
-- [ ] Suite green for ICS tests that still apply
+- [x] Pure `plan_snapshot` / feed meta decisions in domain; apply via ports
+- [x] ICS import, scheduler tick, manual sync, fail-safe, capacity, shutdown
+- [x] `EventMapping` used **only** for ICS external id reconciliation
+- [x] Deterministic or pre-persisted `ical_uid` so PUT-then-remember cannot duplicate
+- [x] Parallel write path respects stop/cancel; batch mapping writes
+- [x] Suite green for ICS tests that still apply
 
 ## Phase 6 — Vertical slice: MCP + tokens
 

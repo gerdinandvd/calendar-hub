@@ -5,6 +5,7 @@ from fastapi.responses import JSONResponse
 
 from app.access import json_error
 from app.api.schemas.sources import SourceCreate, SourcePatch
+from app.domain.errors import DomainError, NotFoundError, SyncBusyError, ValidationError
 from app.i18n import english
 from app.services.sources import (
     SourceFailure,
@@ -15,7 +16,6 @@ from app.services.sources import (
     update_source,
 )
 from app.services.sources.present import list_calendars
-from app.services.sources.sync_ops import start_sync
 from app.services.sources.webhook import rotate_webhook_secret
 
 router = APIRouter()
@@ -73,10 +73,32 @@ def patch_source(
 
 @router.post("/api/sources/{source_id}/sync", response_model=None)
 def post_sync(source_id: str, request: Request) -> dict | JSONResponse:
-    result = start_sync(request.app.state.engine, request.app.state.radicale, source_id)
-    if isinstance(result, SourceFailure):
-        return json_error(result.status, result.error, english(result.detail))
-    return JSONResponse(result, status_code=202)
+    service = getattr(request.app.state, "ics_sync_service", None)
+    if service is None:
+        return json_error(500, "not_ready", "Sync is not ready.")
+    try:
+        service.start_sync(source_id)
+    except NotFoundError:
+        # Webhook rows are filtered out of the modern source repo until Phase 7.
+        found = get_source(request.app.state.engine, source_id)
+        if found is None:
+            return json_error(404, "not_found", english("sentence.not_found"))
+        return json_error(422, "sync_not_supported", english("sentence.sync_unused"))
+    except SyncBusyError:
+        return json_error(409, "sync_running", english("sentence.sync_running"))
+    except ValidationError as exc:
+        if exc.code == "sync_not_supported":
+            return json_error(
+                422, "sync_not_supported", english("sentence.sync_unused")
+            )
+        if exc.code == "sync_disabled":
+            return json_error(422, "sync_disabled", english("sentence.sync_off"))
+        return json_error(
+            422, "invalid_request", english(str(exc) or "sentence.enter_name")
+        )
+    except DomainError:
+        return json_error(500, "internal_error", english("sentence.calendar_saved"))
+    return JSONResponse({"status": "running"}, status_code=202)
 
 
 @router.post("/api/sources/{source_id}/rotate-secret", response_model=None)
