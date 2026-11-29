@@ -9,7 +9,7 @@ import ssl
 import subprocess
 import time
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlencode
 
 import pytest
 
@@ -210,6 +210,7 @@ def test_restore_exercise_brings_back_source_and_event(tmp_path: Path) -> None:
     _assert_local_only(env_path)
     values = _load_env(env_path)
     owner = _basic(values["HUB_USER"], values["HUB_PASSWORD"])
+    user = quote(values["HUB_USER"])
     up = _compose(env_path, "up", "-d", "--build", "--wait")
     try:
         if up.returncode != 0:
@@ -226,35 +227,37 @@ def test_restore_exercise_brings_back_source_and_event(tmp_path: Path) -> None:
 
         _wait(kopia_ready, 180, "kopia did not write a status file")
 
-        status, _headers, raw = _https(
+        status, headers, raw = _https(
             "POST",
-            "/sources?kind=webhook",
+            "/tokens",
             {
                 "Authorization": owner,
                 "HX-Request": "true",
                 "Content-Type": "application/x-www-form-urlencoded",
             },
-            b"name=Restore+hook",
+            urlencode({"name": "Restore PAT", "scope": "calendars:read"}).encode(),
         )
         assert status == 200, raw[:300]
-        secret_match = re.search(rb'id="webhook-secret-value"[^>]*>([^<]+)', raw)
-        url_match = re.search(rb'id="webhook-url">([^<]+)', raw)
-        assert secret_match is not None
-        assert url_match is not None
-        secret = secret_match.group(1).decode()
-        source_id = url_match.group(1).decode().rstrip("/").rsplit("/", 1)[-1]
+        assert headers.get("cache-control") == "no-store"
+        pat_match = re.search(rb"ch_[A-Za-z0-9_-]+", raw)
+        assert pat_match is not None
+        pat = pat_match.group(0).decode("ascii")
 
-        status, _headers, private = _https(
+        status, headers, private = _https(
             "POST",
-            "/api/sources",
-            {"Authorization": owner, "Content-Type": "application/json"},
-            json.dumps({"name": "Restore private"}).encode(),
+            "/sources",
+            {
+                "Authorization": owner,
+                "HX-Request": "true",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            urlencode({"name": "Restore private"}).encode(),
         )
-        assert status == 201, private
-        created = json.loads(private)
-        collection = urlparse(created["collection_url"]).path
-        if not collection.endswith("/"):
-            collection = f"{collection}/"
+        assert status == 200, private[:300]
+        redirect = headers.get("hx-redirect", "")
+        assert redirect.startswith("/sources/"), headers
+        source_id = redirect.rsplit("/", 1)[-1]
+        collection = f"/radicale/{user}/{source_id}/"
         event = f"{collection}restore-1.ics"
         calendar = (
             b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//calendar-hub//EN\r\n"
@@ -273,9 +276,7 @@ def test_restore_exercise_brings_back_source_and_event(tmp_path: Path) -> None:
         check_db = tmp_path / "check.sqlite"
         try:
             _wait(
-                lambda: _replica_has(
-                    env_path, ("Restore private", "Restore hook"), check_db
-                ),
+                lambda: _replica_has(env_path, ("Restore private",), check_db),
                 120,
                 "litestream replica did not contain the source rows",
             )
@@ -371,33 +372,32 @@ def test_restore_exercise_brings_back_source_and_event(tmp_path: Path) -> None:
                 + logs.stderr
             )
 
-        status, _headers, listed = _https(
-            "GET", "/api/sources", {"Authorization": owner}
-        )
+        status, _headers, listed = _https("GET", "/sources", {"Authorization": owner})
         assert status == 200, listed
-        names = {item["name"] for item in json.loads(listed)["sources"]}
-        assert "Restore private" in names
-        assert "Restore hook" in names
+        assert b"Restore private" in listed
         status, _, event_body = _https("GET", event, {"Authorization": owner})
         assert status == 200, event_body[:300]
         assert b"UID:restore-1" in event_body
         assert b"SUMMARY:Restore title" in event_body
-        status, _, hook = _https(
+        status, _, mcp_resp = _https(
             "POST",
-            f"/api/webhooks/{source_id}",
-            {"X-Webhook-Secret": secret, "Content-Type": "application/json"},
+            "/mcp/",
+            {
+                "Authorization": f"Bearer {pat}",
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+            },
             json.dumps(
                 {
-                    "id": "restore-hook-1",
-                    "action": "upsert",
-                    "summary": "Hook after restore",
-                    "start": "2026-10-10T11:00:00",
-                    "end": "2026-10-10T12:00:00",
-                    "timezone": "Europe/Amsterdam",
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "list_calendars", "arguments": {}},
                 }
             ).encode(),
         )
-        assert status == 200, hook[:300]
+        assert status == 200, mcp_resp[:300]
+        assert b"Restore private" in mcp_resp
         elapsed = time.monotonic() - started
         assert elapsed < RESTORE_LIMIT_SECONDS, elapsed
         print(f"restore-seconds={elapsed:.1f}")

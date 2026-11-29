@@ -6,8 +6,8 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from app.db.models import Base
-from app.db.session import make_engine
+from app.adapters.sqlite import make_sqlite_engine
+from app.adapters.sqlite.models import Base
 from app.health import (
     KOPIA_ERROR,
     LITESTREAM_ERROR,
@@ -46,7 +46,7 @@ def test_health_starts_and_stops(tmp_path: Path, monkeypatch) -> None:
         assert body["disk_free_bytes"] > 0
 
     assert db_path.exists()
-    engine = make_engine(db_path)
+    engine = make_sqlite_engine(db_path)
     try:
         with engine.connect() as connection:
             mode = connection.exec_driver_sql("PRAGMA journal_mode").scalar()
@@ -115,22 +115,28 @@ def test_litestream_limits_class_c_lists() -> None:
 def test_mounted_routes() -> None:
     paths = _route_paths(create_app().routes)
     assert "/api/health" in paths
-    assert "/api/sources" in paths
-    assert "/api/sources/{source_id}" in paths
-    assert "/api/calendars" in paths
-    assert "/api/caldav-info" in paths
-    assert "/api/webhooks/{source_id}" in paths
-    assert "/api/agent/v1/calendars" in paths
-    assert "/api/agent/v1/events" in paths
-    assert "/api/agent/v1/events/{event_id}" in paths
     assert "/mcp" in paths
     assert "/tokens" in paths
-    assert "/api/sources/{source_id}/rotate-secret" in paths
-    assert "/api/sync" in paths
+    assert "/sources" in paths
+    assert "/calendars" in paths
     assert "/sync" in paths
-    assert "/api/sources/{source_id}/sync" in paths
     assert "/health" in paths
     assert "/health/panel" in paths
+    for dropped in (
+        "/api/sources",
+        "/api/sources/{source_id}",
+        "/api/sources/{source_id}/sync",
+        "/api/sources/{source_id}/rotate-secret",
+        "/api/calendars",
+        "/api/caldav-info",
+        "/api/sync",
+        "/api/webhooks/{source_id}",
+        "/api/agent/v1/calendars",
+        "/api/agent/v1/events",
+        "/api/agent/v1/events/{event_id}",
+        "/sources/{source_id}/rotate-secret",
+    ):
+        assert dropped not in paths
 
 
 def test_heartbeat_copies_the_litestream_status_time(

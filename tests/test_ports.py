@@ -1,4 +1,4 @@
-"""Smoke imports for ports protocols and domain re-export shims."""
+"""Smoke imports for ports protocols."""
 
 from app import ports
 from app.ports import (
@@ -48,14 +48,3 @@ def test_ports_package_exports() -> None:
     assert TokenRepository is not None
     assert SecretStore is not None
     assert UnitOfWork is not None
-
-
-def test_legacy_reexport_shims() -> None:
-    from app.services.agent import expand as agent_expand
-    from app.sync import ical, ical_time, ical_types, time_values
-
-    assert ical.CalendarEvent is not None
-    assert ical_types.Mark is not None
-    assert ical_time._zone is not None
-    assert time_values.timezone_ok("UTC") is True
-    assert agent_expand.expand_object is not None

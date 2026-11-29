@@ -589,33 +589,17 @@ def test_mcp_bearer_middleware_edge_cases(tmp_path: Path) -> None:
         engine.dispose()
 
 
-def test_mcp_tool_error_branches_and_legacy_facades(
+def test_mcp_tool_error_branches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from types import SimpleNamespace
 
+    from app.domain.types import AgentScope
     from app.mcp import runtime as mcp_runtime
     from app.mcp import server as mcp_server
-    from app.services.agent import (
-        SCOPE_READ,
-        SCOPE_WRITE,
-        ConfirmStore,
-        authenticate_agent,
-        create_event,
-        create_token,
-        delete_event_flow,
-        get_event,
-        list_agent_calendars,
-        list_tokens,
-        require_scope,
-        revoke_token,
-        update_event,
-        verify_bearer,
-    )
-    from app.services.rate_limit import RateLimiter
 
     monkeypatch.setenv("HUB_SECRET_KEY", "phase-6-test-secret-key")
-    engine, store, _coord, _audit, _tokens, agent, _settings = _harness(tmp_path)
+    engine, _store, _coord, _audit, _tokens, agent, _settings = _harness(tmp_path)
     prev = mcp_runtime.RUNTIME.agent_service
     mcp_runtime.bind(agent)
     try:
@@ -626,7 +610,9 @@ def test_mcp_tool_error_branches_and_legacy_facades(
                         agent_token=VerifiedToken(
                             id="t1",
                             name="rw",
-                            scopes=frozenset({SCOPE_READ, SCOPE_WRITE}),
+                            scopes=frozenset(
+                                {AgentScope.READ.value, AgentScope.WRITE.value}
+                            ),
                         )
                     )
                 )
@@ -652,53 +638,6 @@ def test_mcp_tool_error_branches_and_legacy_facades(
             )["status"]
             == 413
         )
-
-        # Legacy facade wrappers stay functional until Phase 7 deletion.
-        created_tok = create_token(engine, name="fac", scopes=[SCOPE_READ])
-        assert isinstance(created_tok, tuple)
-        pub, plain = created_tok
-        assert len(list_tokens(engine)) == 1
-        assert isinstance(create_token(engine, name="", scopes=[SCOPE_READ]), object)
-        assert isinstance(verify_bearer(engine, None), object)
-        assert isinstance(verify_bearer(engine, "Bearer "), object)
-        verified = verify_bearer(engine, f"Bearer {plain}")
-        assert isinstance(verified, VerifiedToken)
-        assert require_scope(verified, SCOPE_READ) is None
-        assert require_scope(verified, SCOPE_WRITE) is not None
-        rates = RateLimiter(limit=1, window=60.0)
-        assert isinstance(
-            authenticate_agent(engine, f"Bearer {plain}", rates, write=False),
-            VerifiedToken,
-        )
-        assert authenticate_agent(engine, f"Bearer {plain}", rates).status == 429  # type: ignore[union-attr]
-        assert isinstance(revoke_token(engine, pub["id"]), dict)
-        assert revoke_token(engine, "missing").status == 404  # type: ignore[union-attr]
-        assert list_agent_calendars(engine)
-
-        created_ev = create_event(
-            engine,
-            store,
-            {
-                "calendar": "priv-1",
-                "summary": "Fac",
-                "start": "2031-05-02T09:00:00",
-                "end": "2031-05-02T10:00:00",
-                "timezone": "UTC",
-            },
-        )
-        assert isinstance(created_ev, dict)
-        assert isinstance(get_event(engine, store, created_ev["id"]), dict)
-        assert isinstance(
-            update_event(engine, store, created_ev["id"], {"summary": "Fac2"}), dict
-        )
-        conf = ConfirmStore()
-        prev_del = delete_event_flow(engine, store, conf, created_ev["id"], None)
-        assert isinstance(prev_del, dict)
-        done_del = delete_event_flow(
-            engine, store, conf, created_ev["id"], prev_del["confirm_token"]
-        )
-        assert isinstance(done_del, dict) and done_del["ok"] is True
-        assert get_event(engine, store, "missing").status == 404  # type: ignore[union-attr]
     finally:
         mcp_runtime.RUNTIME.agent_service = prev
         engine.dispose()

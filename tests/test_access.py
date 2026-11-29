@@ -64,15 +64,6 @@ def test_html_mutation_without_hx_request_does_not_run(
         assert hit["value"] is True
 
 
-def test_webhook_is_exempt_from_json_requirement(tmp_path: Path, monkeypatch) -> None:
-    with _client(tmp_path, monkeypatch) as client:
-        response = client.post("/api/webhooks/source-1", content=b"raw")
-        assert response.status_code != 415
-        assert response.status_code == 404
-        assert "Content-Type must be application/json." not in response.text
-        assert "Traceback" not in response.text
-
-
 def test_unexpected_error_hides_cause_and_traceback(
     tmp_path: Path, monkeypatch, caplog
 ) -> None:

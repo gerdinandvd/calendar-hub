@@ -137,20 +137,7 @@ root_package = "app"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Sync importers and Radicale client are independent"
-type = "independence"
-modules = [
-    "app.sync.ics",
-    "app.sync.webhook",
-    "app.radicale.client",
-]
-# Shared writer may call Radicale; importers must not import the client themselves.
-ignore_imports = [
-    "app.sync.apply -> app.radicale.client",
-]
-
-[[tool.importlinter.contracts]]
-name = "UI and API must not import sync, Radicale, db, secrets, adapters, or log"
+name = "UI, API, and MCP must not import adapters or log directly"
 type = "forbidden"
 source_modules = [
     "app.ui",
@@ -158,14 +145,10 @@ source_modules = [
     "app.mcp",
 ]
 forbidden_modules = [
-    "app.sync",
-    "app.radicale",
-    "app.db",
     "app.adapters",
-    "app.secrets",
     "app.log",
 ]
-# Presentation reaches lower layers only via services/health; direct imports are banned.
+# Presentation reaches lower layers only via application/health; direct imports are banned.
 allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
@@ -174,20 +157,10 @@ type = "layers"
 layers = [
     "app.main",
     "app.api | app.ui | app.mcp",
-    "app.application | app.services | app.health | app.i18n",
-    "app.sync",
-    "app.adapters | app.radicale | app.db",
+    "app.application | app.health | app.i18n",
+    "app.adapters",
     "app.ports | app.config",
     "app.domain",
-]
-# Legacy session delegates engine construction to the sqlite adapter.
-ignore_imports = [
-    "app.db.session -> app.adapters.sqlite.engine",
-    "app.radicale.client -> app.adapters.radicale.client",
-    "app.secrets -> app.adapters.crypto.cipher",
-    "app.sync.runner -> app.adapters.sync.coordinator",
-    "app.services.agent.auth -> app.application.tokens",
-    "app.services.agent.events -> app.application.agent",
 ]
 
 [[tool.importlinter.contracts]]
@@ -202,14 +175,9 @@ forbidden_modules = [
     "app.ui",
     "app.mcp",
     "app.application",
-    "app.services",
     "app.health",
     "app.i18n",
-    "app.sync",
     "app.adapters",
-    "app.radicale",
-    "app.db",
-    "app.secrets",
     "app.log",
     "app.access",
     "fastapi",
@@ -229,14 +197,9 @@ forbidden_modules = [
     "app.ui",
     "app.mcp",
     "app.application",
-    "app.services",
     "app.health",
     "app.i18n",
-    "app.sync",
     "app.adapters",
-    "app.radicale",
-    "app.db",
-    "app.secrets",
     "app.log",
     "app.access",
     "fastapi",
@@ -255,14 +218,9 @@ forbidden_modules = [
     "app.ui",
     "app.mcp",
     "app.application",
-    "app.services",
     "app.health",
     "app.i18n",
-    "app.sync",
     "app.adapters",
-    "app.radicale",
-    "app.db",
-    "app.secrets",
     "app.log",
     "app.access",
 ]
@@ -276,14 +234,9 @@ forbidden_modules = [
     "app.api",
     "app.ui",
     "app.mcp",
-    "app.services",
     "app.health",
     "app.i18n",
-    "app.sync",
     "app.adapters",
-    "app.radicale",
-    "app.db",
-    "app.secrets",
     "app.log",
     "app.access",
     "fastapi",
@@ -295,19 +248,13 @@ forbidden_modules = [
 allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
-name = "UI must not import the owner JSON API"
+name = "UI must not import the API router package"
 type = "forbidden"
 source_modules = ["app.ui"]
 forbidden_modules = ["app.api"]
 
 [[tool.importlinter.contracts]]
-name = "MCP must not import legacy services"
-type = "forbidden"
-source_modules = ["app.mcp"]
-forbidden_modules = ["app.services"]
-
-[[tool.importlinter.contracts]]
-name = "Adapters must not import presentation"
+name = "Adapters must not import presentation or application"
 type = "forbidden"
 source_modules = ["app.adapters"]
 forbidden_modules = [
@@ -316,6 +263,5 @@ forbidden_modules = [
     "app.ui",
     "app.mcp",
     "app.application",
-    "app.services",
     "fastapi",
 ]

@@ -32,7 +32,6 @@ class IcsReady:
 KIND_STYLES: dict[str, KindStyle] = {
     "private": KindStyle("#1a73e8", "blue", "Private"),
     "ics": KindStyle("#f9ab00", "yellow", "External ICS"),
-    "webhook": KindStyle("#9334e6", "purple", "Webhook"),
 }
 
 STATUS_LABELS = {

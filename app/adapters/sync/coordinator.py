@@ -184,31 +184,14 @@ class InProcessSyncCoordinator:
                 raise TimeoutError
             time.sleep(0.01)
 
-    def try_acquire(self, source_id: str) -> threading.Lock | None:
-        """Non-blocking slot take for legacy start_sync; caller must release."""
-
-        lock = self._slot(source_id)
-        if not lock.acquire(blocking=False):
-            return None
-        return lock
-
-    def acquire_lock(self, source_id: str, *, wait: bool = True) -> threading.Lock:
-        lock = self._slot(source_id)
-        if not lock.acquire(blocking=wait):
-            raise SyncBusyError()
-        return lock
-
-    def register_inflight(self, source_id: str, thread: threading.Thread) -> None:
+    def _register_inflight(self, source_id: str, thread: threading.Thread) -> None:
         with self._guard:
             self._inflight[source_id] = thread
 
-    def clear_inflight(self, source_id: str, thread: threading.Thread) -> None:
+    def _clear_inflight(self, source_id: str, thread: threading.Thread) -> None:
         with self._guard:
             if self._inflight.get(source_id) is thread:
                 self._inflight.pop(source_id, None)
-
-    def final_lock(self) -> threading.Lock:
-        return self._final
 
     def _spawn(
         self,
@@ -223,7 +206,7 @@ class InProcessSyncCoordinator:
             name=f"sync-{source_id}",
             daemon=True,
         )
-        self.register_inflight(source_id, thread)
+        self._register_inflight(source_id, thread)
         thread.start()
 
     def _background(
@@ -262,7 +245,7 @@ class InProcessSyncCoordinator:
                         self._mark_error(source_id, message)
             self._log(actor, source_id, run_id, started, outcome, stats)
         finally:
-            self.clear_inflight(source_id, threading.current_thread())
+            self._clear_inflight(source_id, threading.current_thread())
             lock.release()
 
     def _slot(self, source_id: str) -> threading.Lock:
@@ -315,31 +298,6 @@ class InProcessSyncCoordinator:
             state.status = "error"
             state.last_error_at = self._now()
             state.last_error_message = message
-
-    def mark_ok(
-        self,
-        source_id: str,
-        stats: _StatsLike,
-        *,
-        cursor: str | None = None,
-        save_cursor: bool = False,
-    ) -> None:
-        if self._engine is not None:
-            self._mark_ok(source_id, stats, cursor=cursor, save_cursor=save_cursor)
-
-    def mark_error(self, source_id: str, message: str) -> None:
-        if self._engine is not None:
-            self._mark_error(source_id, message)
-
-    def mark_running(self, source_id: str, started: str) -> None:
-        if self._engine is not None:
-            self._mark_running(source_id, started)
-
-    def slot(self, source_id: str) -> threading.Lock:
-        return self._slot(source_id)
-
-    def now(self) -> str:
-        return self._now()
 
     def _log(
         self,

@@ -1,4 +1,4 @@
-"""Cold start and the phase 1 access boundary."""
+"""Cold start, access boundary, CalDAV ACLs, and Docker E2E checks."""
 
 import base64
 import http.client
@@ -13,7 +13,7 @@ import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlencode
 
 import pytest
 
@@ -111,6 +111,77 @@ def _https(
         connection.close()
 
 
+def _exchange(
+    method: str,
+    path: str,
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    context = ssl._create_unverified_context()
+    connection = http.client.HTTPSConnection(
+        "localhost",
+        HTTPS_PORT,
+        context=context,
+        timeout=15,
+    )
+    try:
+        connection.request(method, path, body=body, headers=headers or {})
+        response = connection.getresponse()
+        payload = response.read()
+        found = {name.lower(): value for name, value in response.getheaders()}
+        return response.status, found, payload
+    finally:
+        connection.close()
+
+
+def _hx_post(
+    path: str, owner: str, fields: dict[str, str] | None = None
+) -> tuple[int, dict[str, str], bytes]:
+    body = urlencode(fields or {}).encode("utf-8")
+    return _exchange(
+        "POST",
+        path,
+        {
+            "Authorization": owner,
+            "HX-Request": "true",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body,
+    )
+
+
+def _create_private(owner: str, name: str) -> str:
+    status, headers, raw = _hx_post("/sources", owner, {"name": name})
+    assert status == 200, raw[:300]
+    redirect = headers.get("hx-redirect", "")
+    assert redirect.startswith("/sources/"), (headers, raw[:300])
+    return redirect.rsplit("/", 1)[-1]
+
+
+def _create_ics(owner: str, name: str, url: str, *, poll_seconds: int = 86400) -> str:
+    status, headers, raw = _hx_post(
+        "/sources?kind=ics",
+        owner,
+        {
+            "name": name,
+            "ics_url": url,
+            "ics_allow_http": "1",
+            "poll_seconds": str(poll_seconds),
+        },
+    )
+    assert status == 200, raw[:300]
+    redirect = headers.get("hx-redirect", "")
+    assert redirect.startswith("/sources/"), (headers, raw[:300])
+    return redirect.rsplit("/", 1)[-1]
+
+
+def _delete_source(owner: str, source_id: str) -> None:
+    status, _headers, raw = _hx_post(
+        f"/sources/{source_id}/delete", owner, {"confirm": "true"}
+    )
+    assert status == 200, raw[:300]
+
+
 def _published_ports(item: dict) -> list[int]:
     publishers = item.get("Publishers") or item.get("publishers") or []
     ports: list[int] = []
@@ -196,7 +267,7 @@ def test_public_access_requires_owner_and_blocks_internal_account(
     assert status == 401
     assert b"Traceback" not in body
 
-    status, _, _ = _https("GET", "/api/sources")
+    status, _, _ = _https("GET", "/sources")
     assert status == 401
 
     status, _, _ = _https("PROPFIND", "/radicale/", {"Depth": "0"})
@@ -232,8 +303,12 @@ def test_public_access_requires_owner_and_blocks_internal_account(
     assert status != 200
     assert marker.encode() not in read_back
 
-    status, _, _ = _https("GET", "/api/webhooks/example")
-    assert status != 401
+    # /mcp bypasses Caddy Basic Auth and hits hub's Bearer PAT middleware.
+    status, mcp_body, _ = _https(
+        "POST", "/mcp/", {"Content-Type": "application/json"}, b"{}"
+    )
+    assert status == 401
+    assert json.loads(mcp_body)["error"] == "unauthorized"
 
     users = _compose(ROOT, "exec", "-T", "radicale", "cat", "/data/users")
     assert users.returncode == 0, users.stderr
@@ -264,23 +339,6 @@ def test_public_access_requires_owner_and_blocks_internal_account(
     assert internal_direct.stdout.strip() == "207"
 
 
-def _json_call(
-    method: str,
-    path: str,
-    auth: str,
-    body: dict | None = None,
-) -> tuple[int, dict]:
-    payload = None if body is None else json.dumps(body).encode()
-    status, raw, _ = _https(
-        method,
-        path,
-        {"Authorization": auth, "Content-Type": "application/json"},
-        payload,
-    )
-    parsed = json.loads(raw) if raw else {}
-    return status, parsed
-
-
 def _propfind(path: str, auth: str) -> tuple[int, bytes]:
     body = (
         b"<?xml version='1.0' encoding='utf-8'?>"
@@ -304,14 +362,15 @@ def _propfind(path: str, auth: str) -> tuple[int, bytes]:
 @pytest.mark.integration
 def test_private_collection_roundtrip(stack: dict[str, str]) -> None:
     owner = _basic(stack["HUB_USER"], stack["HUB_PASSWORD"])
-    status, created = _json_call("POST", "/api/sources", owner, {"name": "Home"})
-    assert status == 201, created
-    source_id = created["id"]
-    assert created["collection_path"] == f"/{quote(stack['HUB_USER'])}/{source_id}/"
-    collection = urlparse(created["collection_url"]).path
-    assert collection.endswith(created["collection_path"])
-    assert stack["HUB_INTERNAL_USER"] not in created["collection_url"]
-    assert "password" not in created
+    user = quote(stack["HUB_USER"])
+    source_id = _create_private(owner, "Home")
+    collection = f"/radicale/{user}/{source_id}/"
+
+    status, page, _ = _https("GET", f"/sources/{source_id}", {"Authorization": owner})
+    assert status == 200
+    assert collection.encode() in page
+    assert stack["HUB_INTERNAL_USER"].encode() not in page
+    assert stack["HUB_PASSWORD"].encode() not in page
 
     status, props = _propfind(collection, owner)
     assert status == 207, props[:300]
@@ -357,14 +416,12 @@ def test_private_collection_roundtrip(stack: dict[str, str]) -> None:
     )
     assert status in {200, 201, 204}, status
 
-    status, renamed = _json_call(
-        "PATCH",
-        f"/api/sources/{source_id}",
+    status, _headers, renamed = _hx_post(
+        f"/sources/{source_id}",
         owner,
-        {"name": "Home renamed"},
+        {"name": "Home renamed", "timezone": "Europe/Amsterdam"},
     )
-    assert status == 200, renamed
-    assert renamed["collection_url"] == created["collection_url"]
+    assert status == 200, renamed[:300]
     status, props = _propfind(collection, owner)
     assert status == 207, props[:300]
     assert b"Home renamed" in props
@@ -373,149 +430,35 @@ def test_private_collection_roundtrip(stack: dict[str, str]) -> None:
     assert b"SUMMARY:Second title" in stored
     assert b"UID:event-1" in stored
 
-    status, other = _json_call("POST", "/api/sources", owner, {"name": "Other"})
-    assert status == 201, other
+    _create_private(owner, "Other")
     status, stored, _ = _https("GET", event, {"Authorization": owner})
     assert b"SUMMARY:Second title" in stored
 
-    status, disabled = _json_call(
-        "PATCH",
-        f"/api/sources/{source_id}",
-        owner,
-        {"enabled": 0},
+    status, _headers, disabled = _hx_post(
+        f"/sources/{source_id}/enabled", owner, {"enabled": "0"}
     )
-    assert status == 200, disabled
-    assert disabled["enabled"] == 0
+    assert status == 200, disabled[:300]
     status, props = _propfind(collection, owner)
     assert status == 207, props[:300]
 
-    status, _, _ = _https(
-        "DELETE",
-        event,
-        {"Authorization": owner},
-    )
+    status, _, _ = _https("DELETE", event, {"Authorization": owner})
     assert status in {200, 204}
     status, gone, _ = _https("GET", event, {"Authorization": owner})
     assert status != 200
     assert b"Second title" not in gone
 
-    status, refused = _json_call("DELETE", f"/api/sources/{source_id}", owner, {})
-    assert status == 422, refused
-    status, still = _json_call("GET", f"/api/sources/{source_id}", owner)
+    status, _headers, refused = _hx_post(f"/sources/{source_id}/delete", owner, {})
     assert status == 200
-    assert still["name"] == "Home renamed"
+    assert b"Deletion requires confirmation." in refused
+    status, still, _ = _https("GET", f"/sources/{source_id}", {"Authorization": owner})
+    assert status == 200
+    assert b"Home renamed" in still
 
-    status, removed = _json_call(
-        "DELETE",
-        f"/api/sources/{source_id}?confirm=true",
-        owner,
-        {},
-    )
-    assert status == 200, removed
-    status, missing = _json_call("GET", f"/api/sources/{source_id}", owner)
+    _delete_source(owner, source_id)
+    status, _, _ = _https("GET", f"/sources/{source_id}", {"Authorization": owner})
     assert status == 404
-    assert missing["error"] == "not_found"
     status, props = _propfind(collection, owner)
     assert status != 207
-
-
-def _exchange(
-    method: str,
-    path: str,
-    headers: dict[str, str] | None = None,
-    body: bytes | None = None,
-) -> tuple[int, dict[str, str], bytes]:
-    context = ssl._create_unverified_context()
-    connection = http.client.HTTPSConnection(
-        "localhost",
-        HTTPS_PORT,
-        context=context,
-        timeout=15,
-    )
-    try:
-        connection.request(method, path, body=body, headers=headers or {})
-        response = connection.getresponse()
-        payload = response.read()
-        found = {name.lower(): value for name, value in response.getheaders()}
-        return response.status, found, payload
-    finally:
-        connection.close()
-
-
-@pytest.mark.integration
-def test_webhook_upsert_is_readable_via_caldav(stack: dict[str, str]) -> None:
-    owner = _basic(stack["HUB_USER"], stack["HUB_PASSWORD"])
-    status, headers, raw = _exchange(
-        "POST",
-        "/sources?kind=webhook",
-        {
-            "Authorization": owner,
-            "HX-Request": "true",
-            "Content-Type": "application/x-www-form-urlencoded",
-        },
-        b"name=Webhook+feed",
-    )
-    assert status == 200, raw[:300]
-    assert headers.get("cache-control") == "no-store"
-    secret_match = re.search(rb'id="webhook-secret-value"[^>]*>([^<]+)', raw)
-    url_match = re.search(rb'id="webhook-url">([^<]+)', raw)
-    assert secret_match is not None
-    assert url_match is not None
-    secret = secret_match.group(1).decode()
-    source_id = url_match.group(1).decode().rstrip("/").rsplit("/", 1)[-1]
-    status, page, _ = _https("GET", "/sources", {"Authorization": owner})
-    assert status == 200
-    assert secret.encode() not in page
-
-    payload = {
-        "id": "ext-1",
-        "action": "upsert",
-        "summary": "Webhook title",
-        "start": "2026-10-07T09:00:15",
-        "end": "2026-10-07T10:00:15",
-        "timezone": "Europe/Amsterdam",
-    }
-    started = time.monotonic()
-    status, created, _ = _https(
-        "POST",
-        f"/api/webhooks/{source_id}",
-        {"X-Webhook-Secret": secret, "Content-Type": "application/json"},
-        json.dumps(payload).encode(),
-    )
-    assert status == 200, created
-    status, listed = _json_call("GET", "/api/sources", owner)
-    assert status == 200
-    source = next(item for item in listed["sources"] if item["id"] == source_id)
-    collection = urlparse(source["collection_url"]).path
-    list_body = (
-        b"<?xml version='1.0' encoding='utf-8'?>"
-        b"<D:propfind xmlns:D='DAV:'><D:prop><D:getetag/></D:prop></D:propfind>"
-    )
-    status, listing, _ = _https(
-        "PROPFIND",
-        collection,
-        {"Authorization": owner, "Depth": "1", "Content-Type": "application/xml"},
-        list_body,
-    )
-    assert status == 207, listing[:300]
-    hrefs = re.findall(rb"href>([^<]+\.ics)", listing, flags=re.IGNORECASE)
-    assert hrefs
-    stored = b""
-    for href in hrefs:
-        path = href.decode()
-        if "://" in path:
-            path = urlparse(path).path
-        if not path.startswith("/"):
-            path = collection + path
-        status, stored, _ = _https("GET", path, {"Authorization": owner})
-        if status == 200 and b"Webhook title" in stored:
-            break
-    else:
-        raise AssertionError(listing[:500])
-    assert time.monotonic() - started < 5
-    assert b"DTSTART;TZID=Europe/Amsterdam:20261007T090015" in stored
-    assert b"DTEND;TZID=Europe/Amsterdam:20261007T100015" in stored
-    assert b"SUMMARY:Webhook title" in stored
 
 
 @pytest.mark.integration
@@ -524,35 +467,14 @@ def test_caldav_discovery_and_ics_readonly_acl(stack: dict[str, str]) -> None:
     user = stack["HUB_USER"]
     _make_room(owner, 2)
     server, feed_url = _feed_server(_calendar(1))
-    webhook_id = ""
+    private_id = ""
     ics_id = ""
     try:
-        status, webhook = _json_call(
-            "POST",
-            "/api/sources",
-            owner,
-            {"name": "ACL webhook", "kind": "webhook"},
-        )
-        assert status == 201, webhook
-        webhook_id = webhook["id"]
-        webhook_collection = urlparse(webhook["collection_url"]).path
+        private_id = _create_private(owner, "ACL private")
+        private_collection = f"/radicale/{quote(user)}/{private_id}/"
 
-        status, ics = _json_call(
-            "POST",
-            "/api/sources",
-            owner,
-            {
-                "name": "ACL feed",
-                "kind": "ics",
-                "ics_url": feed_url,
-                "ics_allow_http": 1,
-                "poll_seconds": 86400,
-            },
-        )
-        assert status == 201, ics
-        ics_id = ics["id"]
-        assert f"/ics-{ics_id}/" in ics["collection_path"]
-        ics_collection = urlparse(ics["collection_url"]).path
+        ics_id = _create_ics(owner, "ACL feed", feed_url)
+        ics_collection = f"/radicale/{quote(user)}/ics-{ics_id}/"
 
         list_body = (
             b"<?xml version='1.0' encoding='utf-8'?>"
@@ -572,7 +494,7 @@ def test_caldav_discovery_and_ics_readonly_acl(stack: dict[str, str]) -> None:
             list_body,
         )
         assert status == 207, listing[:400]
-        assert webhook_id.encode() in listing
+        assert private_id.encode() in listing
         assert f"ics-{ics_id}".encode() in listing
 
         probe = _event_bytes("acl-probe", "ACL probe")
@@ -586,7 +508,7 @@ def test_caldav_discovery_and_ics_readonly_acl(stack: dict[str, str]) -> None:
 
         status, _, _ = _https(
             "PUT",
-            f"{webhook_collection}probe.ics",
+            f"{private_collection}probe.ics",
             {"Authorization": owner, "Content-Type": "text/calendar"},
             probe,
         )
@@ -594,15 +516,14 @@ def test_caldav_discovery_and_ics_readonly_acl(stack: dict[str, str]) -> None:
 
         status, ics_props = _propfind(ics_collection, owner)
         assert status == 207, ics_props[:300]
-        status, webhook_props = _propfind(webhook_collection, owner)
-        assert status == 207, webhook_props[:300]
+        status, private_props = _propfind(private_collection, owner)
+        assert status == 207, private_props[:300]
     finally:
         server.shutdown()
         server.server_close()
-        for source_id in (webhook_id, ics_id):
-            if not source_id:
-                continue
-            _json_call("DELETE", f"/api/sources/{source_id}?confirm=true", owner, {})
+        for source_id in (private_id, ics_id):
+            if source_id:
+                _delete_source(owner, source_id)
 
 
 class _FeedHandler(BaseHTTPRequestHandler):
@@ -647,46 +568,46 @@ def _calendar(count: int) -> bytes:
     return ("\r\n".join(lines) + "\r\n").encode()
 
 
+def _listed_source_rows(owner: str) -> list[tuple[str, str]]:
+    status, raw, _ = _https("GET", "/sources", {"Authorization": owner})
+    assert status == 200, raw[:300]
+    html = raw.decode("utf-8", errors="replace")
+    return re.findall(r'<td><a href="/sources/([^"]+)">([^<]+)</a></td>', html)
+
+
 def _make_room(owner: str, needed: int) -> None:
-    sources = _sources(owner)
-    extras = [item for item in sources if str(item["name"]).startswith("Bench ")]
+    sources = _listed_source_rows(owner)
+    extras = [sid for sid, name in sources if name.startswith("Bench ")]
     while len(sources) + needed > 20 and extras:
-        victim = extras.pop()
-        status, body = _json_call(
-            "DELETE",
-            f"/api/sources/{victim['id']}?confirm=true",
-            owner,
-            {},
-        )
-        assert status == 200, body
-        sources = _sources(owner)
-    assert len(sources) + needed <= 20, [item["name"] for item in sources]
+        _delete_source(owner, extras.pop())
+        sources = _listed_source_rows(owner)
+    assert len(sources) + needed <= 20, sources
 
 
-def _sources(owner: str) -> list[dict]:
-    status, body = _json_call("GET", "/api/sources", owner)
-    assert status == 200, body
-    return body["sources"]
+def _sync_page_status(owner: str, name: str) -> str:
+    status, raw, _ = _https("GET", "/sync", {"Authorization": owner})
+    assert status == 200, raw[:300]
+    html = raw.decode("utf-8", errors="replace")
+    match = re.search(
+        rf"<td>{re.escape(name)}</td>\s*<td>[^<]*</td>\s*<td>([^<]+)</td>",
+        html,
+    )
+    assert match is not None, html[:500]
+    return match.group(1).strip()
 
 
-def _sync_row(owner: str, source_id: str) -> dict:
-    status, body = _json_call("GET", "/api/sync", owner)
-    assert status == 200, body
-    return next(item for item in body["sources"] if item["id"] == source_id)
-
-
-def _wait_sync(owner: str, source_id: str, timeout: float) -> dict:
+def _wait_sync(owner: str, name: str, timeout: float) -> str:
     deadline = time.monotonic() + timeout
-    row = _sync_row(owner, source_id)
-    while row["status"] == "running" and time.monotonic() < deadline:
+    state = _sync_page_status(owner, name)
+    while state == "running" and time.monotonic() < deadline:
         time.sleep(0.5)
-        row = _sync_row(owner, source_id)
-    return row
+        state = _sync_page_status(owner, name)
+    return state
 
 
 def _start_sync(owner: str, source_id: str) -> None:
-    status, body = _json_call("POST", f"/api/sources/{source_id}/sync", owner, {})
-    assert status in {202, 409}, body
+    status, _headers, raw = _hx_post(f"/sources/{source_id}/sync?view=sync", owner)
+    assert status == 200, raw[:300]
 
 
 def _memory_bytes(text: str) -> int:
@@ -764,29 +685,14 @@ def test_large_ics_import_stays_within_memory_and_cpu(stack: dict[str, str]) -> 
     count = _perf_event_count()
     timeout = _perf_timeout_seconds()
     owner = _basic(stack["HUB_USER"], stack["HUB_PASSWORD"])
-    have = len(_sources(owner))
+    have = len(_listed_source_rows(owner))
     assert have <= 19, have
     for number in range(19 - have):
-        status, created = _json_call(
-            "POST", "/api/sources", owner, {"name": f"Bench {number}"}
-        )
-        assert status == 201, created
+        _create_private(owner, f"Bench {number}")
     server, url = _feed_server(_calendar(count))
     try:
-        status, created = _json_call(
-            "POST",
-            "/api/sources",
-            owner,
-            {
-                "name": "Large feed",
-                "kind": "ics",
-                "ics_url": url,
-                "ics_allow_http": 1,
-                "poll_seconds": 86400,
-            },
-        )
-        assert status == 201, created
-        assert len(_sources(owner)) == 20
+        source_id = _create_ics(owner, "Large feed", url)
+        assert len(_listed_source_rows(owner)) == 20
         container = _compose(ROOT, "ps", "-q", "hub").stdout.strip()
         assert container
         peaks = {"memory": 0, "cpu": 0.0, "samples": 0}
@@ -807,31 +713,24 @@ def test_large_ics_import_stays_within_memory_and_cpu(stack: dict[str, str]) -> 
         sampler = threading.Thread(target=sample)
         sampler.start()
         try:
-            _start_sync(owner, created["id"])
-            row = _wait_sync(owner, created["id"], timeout)
+            _start_sync(owner, source_id)
+            state = _wait_sync(owner, "Large feed", timeout)
         finally:
             stop.set()
             sampler.join(30)
-        assert row["status"] == "ok", {
-            "status": row["status"],
-            "message": row.get("last_error_message"),
-            "seen": row.get("events_seen"),
-            "upserted": row.get("events_upserted"),
-        }
-        assert row["events_seen"] == count
-        assert row["events_upserted"] == count
+        assert state == "succeeded", state
         assert peaks["samples"] > 0
-        peak_memory = peaks["memory"]
-        peak_cpu = peaks["cpu"]
-        assert peak_memory < 512 * 1024 * 1024, peak_memory
-        assert peak_cpu < 100, peak_cpu
-        collection = urlparse(created["collection_url"]).path
-        status, stored, _ = _https(
-            "GET", f"{collection}e0.ics", {"Authorization": owner}
+        assert peaks["memory"] < 512 * 1024 * 1024, peaks["memory"]
+        assert peaks["cpu"] < 100, peaks["cpu"]
+        collection = f"/radicale/{quote(stack['HUB_USER'])}/ics-{source_id}/"
+        status, listing, _ = _https(
+            "PROPFIND",
+            collection,
+            {"Authorization": owner, "Depth": "1", "Content-Type": "application/xml"},
+            b"<?xml version='1.0' encoding='utf-8'?><D:propfind xmlns:D='DAV:'><D:prop><D:getetag/></D:prop></D:propfind>",
         )
-        assert status == 200
-        assert b"UID:e0" in stored
-        assert b"SUMMARY:e0" in stored
+        assert status == 207, listing[:300]
+        assert b".ics" in listing
     finally:
         server.shutdown()
         server.server_close()
@@ -841,33 +740,18 @@ def test_large_ics_import_stays_within_memory_and_cpu(stack: dict[str, str]) -> 
 @pytest.mark.slow
 def test_etag_stays_stable_across_twenty_propfinds(stack: dict[str, str]) -> None:
     owner = _basic(stack["HUB_USER"], stack["HUB_PASSWORD"])
+    user = quote(stack["HUB_USER"])
     _make_room(owner, 2)
-    status, private = _json_call(
-        "POST", "/api/sources", owner, {"name": "Quiet private"}
-    )
-    assert status == 201, private
-    collection = urlparse(private["collection_url"]).path
+    private_id = _create_private(owner, "Quiet private")
+    collection = f"/radicale/{user}/{private_id}/"
     event = f"{collection}quiet-1.ics"
     _put_event(event, owner, _event_bytes("quiet-1", "Quiet title"))
     server, url = _feed_server(_calendar(1))
     try:
-        status, ics = _json_call(
-            "POST",
-            "/api/sources",
-            owner,
-            {
-                "name": "Quiet feed",
-                "kind": "ics",
-                "ics_url": url,
-                "ics_allow_http": 1,
-                "poll_seconds": 86400,
-            },
-        )
-        assert status == 201, ics
-        _start_sync(owner, ics["id"])
-        synced = _wait_sync(owner, ics["id"], 60)
-        assert synced["status"] == "ok", synced
-        before = {item["id"]: item.get("poll_seconds") for item in _sources(owner)}
+        ics_id = _create_ics(owner, "Quiet feed", url)
+        _start_sync(owner, ics_id)
+        assert _wait_sync(owner, "Quiet feed", 60) == "succeeded"
+        before = _listed_source_rows(owner)
         etag, body = _get_event(event, owner)
         assert b"UID:quiet-1" in body
         assert b"SUMMARY:Quiet title" in body
@@ -882,8 +766,7 @@ def test_etag_stays_stable_across_twenty_propfinds(stack: dict[str, str]) -> Non
         later_etag, later_body = _get_event(event, owner)
         assert later_etag == etag == minute_etag
         assert later_body == body == minute_body
-        after = {item["id"]: item.get("poll_seconds") for item in _sources(owner)}
-        assert after == before
+        assert _listed_source_rows(owner) == before
     finally:
         server.shutdown()
         server.server_close()
@@ -892,12 +775,10 @@ def test_etag_stays_stable_across_twenty_propfinds(stack: dict[str, str]) -> Non
 @pytest.mark.integration
 def test_caldav_survives_hub_and_radicale_restarts(stack: dict[str, str]) -> None:
     owner = _basic(stack["HUB_USER"], stack["HUB_PASSWORD"])
+    user = quote(stack["HUB_USER"])
     _make_room(owner, 1)
-    status, private = _json_call(
-        "POST", "/api/sources", owner, {"name": "Restart private"}
-    )
-    assert status == 201, private
-    collection = urlparse(private["collection_url"]).path
+    private_id = _create_private(owner, "Restart private")
+    collection = f"/radicale/{user}/{private_id}/"
     event = f"{collection}restart-1.ics"
     _put_event(event, owner, _event_bytes("restart-1", "Restart title"))
     etag, body = _get_event(event, owner)

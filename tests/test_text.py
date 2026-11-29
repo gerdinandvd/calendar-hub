@@ -1,23 +1,23 @@
 """Catalog keys, English API text, and stored sentences."""
 
+from app.adapters.sync.coordinator import (
+    CAPACITY_MESSAGE,
+    PROCESS_STOPPED,
+    SAVE_MESSAGE,
+)
 from app.i18n import EN, english, present
-from app.sync.apply import CAPACITY_MESSAGE, SAVE_MESSAGE
-from app.sync.ics import FETCH_MESSAGE, READ_MESSAGE, SIZE_MESSAGE, TIMEOUT_MESSAGE
-from app.sync.runner import PROCESS_STOPPED
 
 _CODES = (
     SAVE_MESSAGE,
     CAPACITY_MESSAGE,
-    FETCH_MESSAGE,
-    TIMEOUT_MESSAGE,
-    SIZE_MESSAGE,
-    READ_MESSAGE,
+    "sentence.feed_fetch",
+    "sentence.feed_timeout",
+    "sentence.feed_size",
+    "sentence.feed_read",
     PROCESS_STOPPED,
     "sentence.not_found",
     "sentence.sync_unused",
     "sentence.sync_off",
-    "sentence.process_stopped",
-    "sentence.feed_fetch",
 )
 
 

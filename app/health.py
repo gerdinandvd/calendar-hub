@@ -9,8 +9,9 @@ from pathlib import Path
 
 from sqlalchemy.engine import Engine
 
-from app.db.session import sqlite_path
-from app.radicale.client import RadicaleClient, RadicaleError
+from app.config import Settings
+from app.domain.errors import CalendarStoreError
+from app.ports.calendar_store import CalendarStore
 
 logger = logging.getLogger("app")
 
@@ -26,7 +27,7 @@ KOPIA_ERROR = "The backup is older than 8 hours."
 
 def report(
     engine: Engine,
-    radicale: RadicaleClient,
+    radicale: CalendarStore,
     now: datetime | None = None,
 ) -> dict[str, object]:
     """One reading of the health section. HTTP stays 200 when a part is unhealthy."""
@@ -121,10 +122,10 @@ def _sqlite_status(engine: Engine) -> str:
     return "ok"
 
 
-def _radicale_ok(radicale: RadicaleClient) -> bool:
+def _radicale_ok(radicale: CalendarStore) -> bool:
     try:
         return radicale.reachable()
-    except RadicaleError:
+    except CalendarStoreError:
         return False
 
 
@@ -145,7 +146,7 @@ def _stamp_status(
 
 def _disk_free() -> int:
     try:
-        return int(shutil.disk_usage(sqlite_path().parent).free)
+        return int(shutil.disk_usage(Settings.from_env().sqlite_path.parent).free)
     except OSError:
         logger.error("disk_error")
         return 0

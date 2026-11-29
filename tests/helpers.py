@@ -1,4 +1,4 @@
-"""Shared helpers for ICS and webhook HTTP tests."""
+"""Shared helpers for ICS and HTTP tests."""
 
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8,12 +8,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from tests.fakes import FakeRadicale
 
-from app.db.models import EventMapping, SourceSecret, SyncState
-from app.secrets import decrypt
+from app.adapters.sqlite.models import EventMappingRow, SyncStateRow
+from app.ui.source_errors import view_as_dict
 
 JSON = {"Content-Type": "application/json"}
 HX = {"HX-Request": "true"}
-WEBHOOK_MARKER = "ZzMarkerTitle"
 
 
 class Feed:
@@ -107,81 +106,42 @@ def make_event(uid: str, **lines: str) -> list[str]:
     return body
 
 
-def create_ics_source(client: TestClient, url: str, **extra) -> dict:
-    body = {
-        "name": extra.pop("name", "Feed"),
-        "kind": "ics",
-        "ics_url": url,
-        "ics_allow_http": extra.pop("ics_allow_http", 1),
-        **extra,
-    }
-    response = client.post("/api/sources", json=body, headers=JSON)
-    assert response.status_code == 201, response.text
-    return response.json()
-
-
-def trigger_sync(client: TestClient, source_id: str):
-    return client.post(f"/api/sources/{source_id}/sync", json={}, headers=JSON)
-
-
-def create_webhook_source(
-    client: TestClient, name: str = "Hook", enabled: int = 1
+def create_private_source(
+    client: TestClient,
+    name: str = "Home",
+    *,
+    timezone_name: str | None = None,
+    enabled: bool = True,
 ) -> dict:
-    response = client.post(
-        "/api/sources",
-        json={"name": name, "kind": "webhook", "enabled": enabled},
-        headers=JSON,
+    view = client.app.state.source_service.create_private(
+        name=name,
+        timezone_name=timezone_name,
+        enabled=enabled,
     )
-    assert response.status_code == 201, response.text
-    body = response.json()
-    assert "webhook_secret" not in body
-    assert body["kind"] == "webhook"
-    assert body["color"] == "#9334e6"
-    assert body["kind_label"] == "Webhook"
-    assert body["status"] == "idle"
-    assert body["status_label"] == "not yet started"
-    return body
+    return view_as_dict(view)
 
 
-def webhook_secret(engine, source_id: str) -> str:
-    with Session(engine) as session:
-        row = session.get(SourceSecret, source_id)
-        assert row is not None and row.webhook_secret
-        plain = decrypt(row.webhook_secret)
-        assert plain not in row.webhook_secret
-        return plain
-
-
-def webhook_payload(**extra) -> dict:
-    body = {
-        "id": "ext-1",
-        "action": "upsert",
-        "summary": WEBHOOK_MARKER,
-        "description": "notes",
-        "location": "room",
-        "start": "2026-10-07T09:00:15",
-        "end": "2026-10-07T10:00:15",
-        "all_day": False,
-        "timezone": "Europe/Amsterdam",
-        "rrule": "FREQ=WEEKLY;BYDAY=MO",
-        "status": "confirmed",
-    }
-    body.update(extra)
-    return body
-
-
-def send_webhook(client: TestClient, source_id: str, secret: str, body: dict):
-    return client.post(
-        f"/api/webhooks/{source_id}",
-        json=body,
-        headers={"X-Webhook-Secret": secret},
+def create_ics_source(client: TestClient, url: str, **extra) -> dict:
+    view = client.app.state.source_service.create_ics(
+        name=extra.pop("name", "Feed"),
+        ics_url=url,
+        ics_allow_http=bool(extra.pop("ics_allow_http", True)),
+        poll_seconds=extra.pop("poll_seconds", None),
+        ics_authorization_header=extra.pop("ics_authorization_header", None),
+        timezone_name=extra.pop("timezone", None),
+        enabled=bool(extra.pop("enabled", True)),
     )
+    return view_as_dict(view)
+
+
+def trigger_sync(client: TestClient, source_id: str) -> None:
+    client.app.state.ics_sync_service.start_sync(source_id)
 
 
 def source_mappings(engine, source_id: str) -> list[dict]:
     with Session(engine) as session:
         rows = session.scalars(
-            select(EventMapping).where(EventMapping.source_id == source_id)
+            select(EventMappingRow).where(EventMappingRow.source_id == source_id)
         ).all()
         return [
             {
@@ -197,7 +157,7 @@ def source_mappings(engine, source_id: str) -> list[dict]:
 
 def source_state(engine, source_id: str) -> dict:
     with Session(engine) as session:
-        row = session.get(SyncState, source_id)
+        row = session.get(SyncStateRow, source_id)
         assert row is not None
         return {
             "status": row.status,

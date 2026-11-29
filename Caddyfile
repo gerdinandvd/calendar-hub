@@ -19,7 +19,7 @@
 		}
 	}
 
-	@open path /api/webhooks /api/webhooks/* /api/agent /api/agent/* /mcp /mcp/*
+	@open path /mcp /mcp/*
 	handle @open {
 		reverse_proxy hub:8000
 	}
