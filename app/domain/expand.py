@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -10,8 +11,11 @@ from dateutil.rrule import rrulestr
 
 from app.domain.types import CalendarEvent, CalendarObject, Mark, Occurrence
 
-# Cap expansions per series so a forever RRULE cannot fill memory.
+# Cap expansions and rule scans so forever/sub-daily/distant RRULEs cannot DoS memory or CPU.
 _MAX_OCCURRENCES = 400
+_MAX_ITERATIONS = 20_000
+_ALLOWED_FREQS = frozenset({"DAILY", "WEEKLY", "MONTHLY", "YEARLY"})
+_FREQ_RE = re.compile(r"(?:^|;)FREQ=([A-Z]+)(?:;|$)", re.IGNORECASE)
 
 
 def expand_object(
@@ -125,14 +129,20 @@ def _occurrence_starts(
     bound_start = _as_datetime(window_start)
     bound_end = _as_datetime(window_end)
     for rule in rules:
+        if not _rule_freq_allowed(rule):
+            continue
         text = rule if rule.upper().startswith("RRULE:") else f"RRULE:{rule}"
         try:
             parsed = rrulestr(text, dtstart=dtstart)
         except (ValueError, TypeError):
             continue
         try:
-            for moment in parsed.xafter(bound_start, inc=True):
+            for steps, moment in enumerate(parsed, start=1):
+                if steps > _MAX_ITERATIONS:
+                    break
                 aware = _as_datetime(moment)
+                if aware < bound_start:
+                    continue
                 if aware > bound_end:
                     break
                 moments.append(moment)
@@ -147,6 +157,14 @@ def _occurrence_starts(
     return moments
 
 
+def _rule_freq_allowed(rule: str) -> bool:
+    body = rule.strip()
+    if body.upper().startswith("RRULE:"):
+        body = body[6:]
+    match = _FREQ_RE.search(body)
+    return match is not None and match.group(1).upper() in _ALLOWED_FREQS
+
+
 def _duration(event: CalendarEvent) -> timedelta | None:
     if event.end_value is None:
         return None
@@ -158,12 +176,14 @@ def _duration(event: CalendarEvent) -> timedelta | None:
 def _overlaps_window(
     event: CalendarEvent, window_start: datetime, window_end: datetime
 ) -> bool:
+    bound_start = _as_datetime(window_start)
+    bound_end = _as_datetime(window_end)
     start = _as_datetime(_to_moment(event.start_value, event.all_day, event.timezone))
     if event.end_value is None:
         end = start + (timedelta(days=1) if event.all_day else timedelta(hours=1))
     else:
         end = _as_datetime(_to_moment(event.end_value, event.all_day, event.timezone))
-    return start < window_end and end > window_start
+    return start < bound_end and end > bound_start
 
 
 def _to_moment(value: str, all_day: bool, timezone: str | None) -> datetime | date:
