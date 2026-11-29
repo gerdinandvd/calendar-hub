@@ -11,15 +11,22 @@ from app.adapters.crypto import AesGcmCipher
 from app.adapters.http_feed import HttpFeedFetcher
 from app.adapters.sqlite import SqliteUnitOfWork, make_sqlite_engine
 from app.adapters.sync import InProcessSyncCoordinator
-from app.adapters.system import StructuredAuditLogger, SystemClock
+from app.adapters.system import (
+    InMemoryConfirmStore,
+    InMemoryRateLimiter,
+    StructuredAuditLogger,
+    SystemClock,
+)
 from app.api.routers.agent import router as agent_router
 from app.api.routers.caldav_info import router as caldav_router
 from app.api.routers.health import router as health_router
 from app.api.routers.sources import router as sources_router
 from app.api.routers.sync import router as sync_router
 from app.api.routers.webhooks import router as webhooks_router
+from app.application.agent import AgentService
 from app.application.ics_sync import IcsSyncService
 from app.application.sources import SourceService
+from app.application.tokens import TokenService
 from app.config import Settings
 from app.db.models import Base
 from app.health import Heartbeat
@@ -31,9 +38,7 @@ from app.mcp.server import mcp as mcp_server
 from app.ports.calendar_store import CalendarStore
 from app.ports.feed import FeedFetcher
 from app.radicale.client import RadicaleClient
-from app.services.agent import ConfirmStore
 from app.services.agent.query import ensure_mapping_uid_index
-from app.services.rate_limit import RateLimiter
 from app.services.sources.sync_ops import (
     ensure_sync_states,
     migrate_ics_collection_paths,
@@ -79,6 +84,9 @@ def bind_calendar_store(app: FastAPI, store: CalendarStore) -> None:
     sync_service = getattr(app.state, "ics_sync_service", None)
     if sync_service is not None:
         sync_service.rebind_store(store)
+    agent_service = getattr(app.state, "agent_service", None)
+    if agent_service is not None:
+        agent_service.rebind_store(store)
 
 
 def bind_feed_fetcher(app: FastAPI, fetcher: FeedFetcher) -> None:
@@ -142,13 +150,30 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         ensure_mapping_uid_index(engine)
         ensure_sync_states(engine)
         migrate_ics_collection_paths(engine, app.state.radicale)
-        app.state.webhook_rates = RateLimiter()
-        app.state.agent_rates = RateLimiter()
-        app.state.agent_confirms = ConfirmStore()
-        bind_mcp(engine, app.state.radicale, app.state.agent_confirms)
+        app.state.webhook_rates = InMemoryRateLimiter()
+        app.state.agent_rates = InMemoryRateLimiter()
+        app.state.failed_auth_rates = InMemoryRateLimiter(limit=20, window=60.0)
+        app.state.agent_confirms = InMemoryConfirmStore(clock=clock)
+        app.state.token_service = TokenService(
+            uow=cast(Any, uow),
+            clock=clock,
+            audit=audit,
+        )
+        app.state.agent_service = AgentService(
+            uow=cast(Any, uow),
+            calendar_store=calendar_store,
+            coordinator=coordinator,
+            clock=clock,
+            audit=audit,
+            settings=settings,
+            token_rates=app.state.agent_rates,
+            failed_auth_rates=app.state.failed_auth_rates,
+            confirm_store=app.state.agent_confirms,
+        )
+        bind_mcp(app.state.agent_service)
         mcp_asgi = build_mcp_app()
         _mcp_mount.app = AgentBearerMiddleware(
-            mcp_asgi, engine=engine, rates=app.state.agent_rates
+            mcp_asgi, agent_service=app.state.agent_service
         )
         arm()
         heartbeat = Heartbeat()

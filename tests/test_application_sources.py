@@ -250,3 +250,93 @@ def test_private_sync_status_is_na(db_engine: Engine) -> None:
         state = tx.sync_states.get(created.id)
     assert state is not None
     assert state.status is SyncStatus.NA
+
+
+def test_ics_source_lifecycle_create_update_toggle_and_delete(
+    db_engine: Engine,
+) -> None:
+    import base64
+
+    from app.adapters.crypto import AesGcmCipher
+
+    initialize_schema(db_engine)
+    key = base64.urlsafe_b64encode(b"calendar-hub-local-dev-key-32b!!").decode()
+    fake = FakeRadicale()
+    audit = FakeAudit()
+    service = SourceService(
+        uow=SqliteUnitOfWork(db_engine),
+        calendar_store=fake,
+        clock=FakeClock(),
+        audit=audit,
+        settings=_settings(secret_key=key),
+        cipher=AesGcmCipher(key),
+    )
+    created = service.create_ics(
+        name="Feed One",
+        ics_url="https://example.test/feed.ics",
+        poll_seconds=600,
+        ics_authorization_header="Bearer secret-token",
+    )
+    assert created.kind == "ics"
+    assert created.ics_authorization_set is True
+    assert created.poll_seconds == 600
+
+    updated = service.update_ics(
+        created.id,
+        name="Feed Renamed",
+        timezone_name="Europe/Amsterdam",
+        ics_url="http://example.test/feed.ics",
+        ics_allow_http=True,
+        poll_seconds=900,
+        clear_ics_authorization=True,
+    )
+    assert updated.name == "Feed Renamed"
+    assert updated.ics_authorization_set is False
+    assert updated.ics_allow_http == 1
+    assert updated.poll_seconds == 900
+
+    rotated = service.update_ics(
+        created.id,
+        ics_authorization_header="Bearer rotated-token",
+    )
+    assert rotated.ics_authorization_set is True
+
+    toggled = service.set_enabled(created.id, enabled=False)
+    assert toggled.enabled == 0
+
+    with pytest.raises(NotFoundError):
+        service.update_ics("missing-id", name="Nope")
+
+    other = service.create_private(name="Private One")
+    with pytest.raises(ValidationError):
+        service.update_ics(other.id, name="Wrong Kind")
+    with pytest.raises(ConflictError):
+        service.update_ics(created.id, name="Private One")
+
+    service.delete_source(created.id, confirm=True)
+    assert service.get_source(created.id) is None
+
+    # Create ICS rollback on store failure & secret key error when cipher absent.
+    fake.fail_create = True
+    with pytest.raises(CalendarStoreError):
+        service.create_ics(
+            name="FailFeed",
+            ics_url="https://example.test/fail.ics",
+            poll_seconds=600,
+        )
+    no_cipher = SourceService(
+        uow=SqliteUnitOfWork(db_engine),
+        calendar_store=FakeRadicale(),
+        clock=FakeClock(),
+        audit=FakeAudit(),
+        settings=_settings(secret_key=""),
+    )
+    from app.domain.errors import SecretKeyError
+
+    with pytest.raises(SecretKeyError):
+        no_cipher.create_ics(
+            name="NeedsKey",
+            ics_url="https://example.test/auth.ics",
+            poll_seconds=600,
+            ics_authorization_header="Bearer x",
+        )

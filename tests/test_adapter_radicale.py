@@ -172,3 +172,47 @@ def test_failed_report_raises_calendar_store_error() -> None:
         store.close()
         server.shutdown()
         server.server_close()
+
+
+def test_query_events_unescapes_xml_entities_and_cdata() -> None:
+    class EscapedHandler(BaseHTTPRequestHandler):
+        def do_REPORT(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length:
+                self.rfile.read(length)
+            payload = (
+                b"<?xml version='1.0' encoding='utf-8'?>"
+                b"<D:multistatus xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:caldav'>"
+                b"<D:response><D:href>/owner/one/a.ics</D:href>"
+                b"<D:propstat><D:prop><C:calendar-data>"
+                b"BEGIN:VCALENDAR&#13;\nSUMMARY:R&amp;D &lt;team&gt;&#13;\nEND:VCALENDAR"
+                b"</C:calendar-data></D:prop></D:propstat></D:response>"
+                b"<D:response><D:href>/owner/one/b.ics</D:href>"
+                b"<D:propstat><D:prop><C:calendar-data>"
+                b"<![CDATA[BEGIN:VCALENDAR\r\nSUMMARY:A&B\r\nEND:VCALENDAR]]>"
+                b"</C:calendar-data></D:prop></D:propstat></D:response>"
+                b"</D:multistatus>"
+            )
+            self.send_response(207)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), EscapedHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    store = RadicaleCalendarStore(
+        f"http://127.0.0.1:{server.server_address[1]}", "hub", "secret"
+    )
+    try:
+        rows = store.query_events("/owner/one/")
+        assert len(rows) == 2
+        assert b"SUMMARY:R&D <team>" in rows[0][1]
+        assert b"SUMMARY:A&B" in rows[1][1]
+    finally:
+        store.close()
+        server.shutdown()
+        server.server_close()

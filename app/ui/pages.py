@@ -4,12 +4,6 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 
 from app.domain.errors import DomainError, NotFoundError
-from app.services.agent import (
-    AgentError,
-    create_token,
-    list_tokens,
-    revoke_token,
-)
 from app.services.sources import (
     SourceFailure,
     create_source,
@@ -59,6 +53,10 @@ def _service(request: Request):
 
 def _sync_service(request: Request):
     return request.app.state.ics_sync_service
+
+
+def _token_service(request: Request):
+    return request.app.state.token_service
 
 
 def _caldav_context(request: Request) -> dict:
@@ -456,32 +454,35 @@ async def tokens_create(request: Request) -> HTMLResponse:
     form = await request.form()
     name = str(form.get("name") or "")
     scopes = [str(value) for value in form.getlist("scope")]
-    result = create_token(request.app.state.engine, name=name, scopes=scopes)
-    if isinstance(result, AgentError):
+    try:
+        created = _token_service(request).create_token(name=name, scopes=scopes)
+    except DomainError as exc:
         return _tokens_response(
             request,
-            error=_sentence(request, result.detail),
+            error=_sentence(request, str(exc)),
             plaintext="",
             draft_name=name,
             draft_scopes=scopes or ["calendars:read"],
         )
-    public, plaintext = result
-    return _tokens_response(
+    response = _tokens_response(
         request,
         error="",
-        plaintext=plaintext,
+        plaintext=created.plaintext,
         draft_name="",
         draft_scopes=["calendars:read"],
-        notice_token=public,
     )
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    return response
 
 
 @router.post("/tokens/{token_id}/revoke")
 def tokens_revoke(request: Request, token_id: str) -> HTMLResponse:
-    result = revoke_token(request.app.state.engine, token_id)
     error = ""
-    if isinstance(result, AgentError):
-        error = _sentence(request, result.detail)
+    try:
+        _token_service(request).revoke_token(token_id)
+    except DomainError as exc:
+        error = _sentence(request, str(exc))
     return _tokens_response(
         request,
         error=error,
@@ -498,12 +499,10 @@ def _tokens_context(
     plaintext: str,
     draft_name: str,
     draft_scopes: list[str],
-    notice_token: dict | None = None,
 ) -> dict:
-    _ = notice_token
     return {
         "title": _t(request)("nav.tokens"),
-        "tokens": list_tokens(request.app.state.engine),
+        "tokens": _token_service(request).list_tokens(),
         "error": error,
         "plaintext": plaintext,
         "draft_name": draft_name,
@@ -518,7 +517,6 @@ def _tokens_response(
     plaintext: str,
     draft_name: str,
     draft_scopes: list[str],
-    notice_token: dict | None = None,
 ) -> HTMLResponse:
     context = _tokens_context(
         request,
@@ -526,7 +524,6 @@ def _tokens_response(
         plaintext=plaintext,
         draft_name=draft_name,
         draft_scopes=draft_scopes,
-        notice_token=notice_token,
     )
     if request.headers.get("hx-request", "").strip():
         return _render(request, "tokens_panel.html", context)

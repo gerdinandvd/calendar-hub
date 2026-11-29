@@ -11,13 +11,20 @@ from app.ports.repositories import (
     UnitOfWork,
 )
 from app.ports.sync import SyncCoordinator
-from app.ports.system import AuditLogger, Cipher, Clock, RateLimiterPort
+from app.ports.system import (
+    AuditLogger,
+    Cipher,
+    Clock,
+    ConfirmStorePort,
+    RateLimiterPort,
+)
 
 __all__ = [
     "AuditLogger",
     "CalendarStore",
     "Cipher",
     "Clock",
+    "ConfirmStorePort",
     "FeedFetcher",
     "MappingRepository",
     "RateLimiterPort",

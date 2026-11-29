@@ -3,7 +3,7 @@
 import logging
 import re
 
-ACTORS = frozenset({"owner", "scheduler", "webhook"})
+ACTORS = frozenset({"owner", "scheduler", "webhook", "agent"})
 
 _VALUE = r"(?:\"[^\"]*\"|'[^']*'|\S+)"
 _AUTHORIZATION = re.compile(rf"(?i)\bauthorization\b\s*[:=]\s*(?:basic\s+)?{_VALUE}")
@@ -52,7 +52,7 @@ def configure_logging() -> None:
 
 def log_mutation(*, actor: str, source_id: str, message: str) -> None:
     if actor not in ACTORS:
-        raise ValueError("actor must be owner, scheduler, or webhook")
+        raise ValueError("actor must be owner, scheduler, webhook, or agent")
     if not source_id.strip():
         raise ValueError("source_id is required")
     configure_logging()

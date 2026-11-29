@@ -59,14 +59,14 @@ Do not redesign the pyramid yet. Make the current suite editable during the move
 
 ## Phase 6 — Vertical slice: MCP + tokens
 
-- [ ] Stateless opaque event IDs `(source_id, ical_uid)` encode/verify
-- [ ] MCP list/search via CalDAV `REPORT` (no SQLite writes on read)
-- [ ] MCP create/update/delete on `private` only; shared `SyncCoordinator` lock
-- [ ] Confirm-delete store scoped to token id; TTL/replay rules
-- [ ] Tokens UI: hash-only storage, one-time plaintext + `Cache-Control: no-store`, revoke
-- [ ] Failed-auth and per-token rate limits; body size before heavy parse
-- [ ] Remove ContextVar token leak (explicit actor passed into use-cases)
-- [ ] Suite green for MCP/token behaviours
+- [x] Stateless opaque event IDs `(source_id, ical_uid)` encode/verify
+- [x] MCP list/search via CalDAV `REPORT` (no SQLite writes on read)
+- [x] MCP create/update/delete on `private` only; shared `SyncCoordinator` lock
+- [x] Confirm-delete store scoped to token id; TTL/replay rules
+- [x] Tokens UI: hash-only storage, one-time plaintext + `Cache-Control: no-store`, revoke
+- [x] Failed-auth and per-token rate limits; body size before heavy parse
+- [x] Remove ContextVar token leak (explicit actor passed into use-cases)
+- [x] Suite green for MCP/token behaviours
 
 ## Phase 7 — Delete dropped surfaces and dead code
 
