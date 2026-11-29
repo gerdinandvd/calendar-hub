@@ -8,6 +8,7 @@ from contextlib import contextmanager
 
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.adapters.sqlite.models import (
@@ -17,6 +18,7 @@ from app.adapters.sqlite.models import (
     SourceSecretRow,
     SyncStateRow,
 )
+from app.domain.errors import ConflictError
 from app.domain.types import (
     AgentTokenRecord,
     EventMappingRecord,
@@ -26,8 +28,12 @@ from app.domain.types import (
     SyncStatus,
 )
 
+_KNOWN_KINDS = frozenset(item.value for item in SourceKind)
 
-def _source_record(row: SourceRow) -> SourceRecord:
+
+def _source_record(row: SourceRow) -> SourceRecord | None:
+    if row.kind not in _KNOWN_KINDS:
+        return None
     return SourceRecord(
         id=row.id,
         kind=SourceKind(row.kind),
@@ -125,17 +131,26 @@ class SqliteSourceRepository:
 
     def get(self, source_id: str) -> SourceRecord | None:
         row = self._session.get(SourceRow, source_id)
-        return None if row is None else _source_record(row)
+        if row is None:
+            return None
+        return _source_record(row)
 
     def get_by_name(self, name: str) -> SourceRecord | None:
         row = self._session.scalar(select(SourceRow).where(SourceRow.name == name))
-        return None if row is None else _source_record(row)
+        if row is None:
+            return None
+        return _source_record(row)
 
     def list_all(self) -> list[SourceRecord]:
         rows = self._session.scalars(
             select(SourceRow).order_by(SourceRow.created_at, SourceRow.id)
         ).all()
-        return [_source_record(row) for row in rows]
+        found: list[SourceRecord] = []
+        for row in rows:
+            record = _source_record(row)
+            if record is not None:
+                found.append(record)
+        return found
 
     def add(self, source: SourceRecord) -> None:
         row = SourceRow(id=source.id)
@@ -338,20 +353,10 @@ class SqliteSecretStore:
             self._session.delete(row)
 
 
-class SqliteUnitOfWork:
-    """Transactional boundary over SQLite repositories."""
+class _SqliteTransaction:
+    """One transactional boundary with its own session."""
 
-    def __init__(self, engine: Engine) -> None:
-        self._engine = engine
-        self._session: Session | None = None
-        self.sources: SqliteSourceRepository
-        self.mappings: SqliteMappingRepository
-        self.sync_states: SqliteSyncStateRepository
-        self.tokens: SqliteTokenRepository
-        self.secrets: SqliteSecretStore
-        self._bind_session(Session(engine))
-
-    def _bind_session(self, session: Session) -> None:
+    def __init__(self, session: Session) -> None:
         self._session = session
         self.sources = SqliteSourceRepository(session)
         self.mappings = SqliteMappingRepository(session)
@@ -359,23 +364,31 @@ class SqliteUnitOfWork:
         self.tokens = SqliteTokenRepository(session)
         self.secrets = SqliteSecretStore(session)
 
-    @contextmanager
-    def begin(self) -> Iterator[SqliteUnitOfWork]:
-        session = Session(self._engine)
-        previous = self._session
-        self._bind_session(session)
-        try:
-            with session.begin():
-                yield self
-        finally:
-            session.close()
-            if previous is not None:
-                self._bind_session(previous)
-
     def commit(self) -> None:
-        if self._session is not None:
-            self._session.commit()
+        self._session.commit()
 
     def rollback(self) -> None:
-        if self._session is not None:
-            self._session.rollback()
+        self._session.rollback()
+
+
+class SqliteUnitOfWork:
+    """Factory for transactional SQLite repository bundles."""
+
+    def __init__(self, engine: Engine) -> None:
+        self._engine = engine
+
+    @contextmanager
+    def begin(self) -> Iterator[_SqliteTransaction]:
+        session = Session(self._engine)
+        tx = _SqliteTransaction(session)
+        try:
+            with session.begin():
+                yield tx
+        except IntegrityError as exc:
+            raise ConflictError(
+                "That name is already in use.",
+                field="name",
+                code="name_in_use",
+            ) from exc
+        finally:
+            session.close()

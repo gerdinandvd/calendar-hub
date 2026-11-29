@@ -224,7 +224,7 @@ def test_admin_pages_and_field_errors(hub_client, fake_radicale) -> None:
     assert 'name="confirm"' not in page.text.split("<dialog")[0]
     _assert_labels(page.text)
 
-    source_id = client.get("/api/sources").json()["sources"][0]["id"]
+    source_id = created.headers["hx-redirect"].rsplit("/", 1)[-1]
     bad = client.post(
         f"/sources/{source_id}",
         data={"name": "", "timezone": "Not/AZone"},
@@ -256,7 +256,7 @@ def test_admin_pages_and_field_errors(hub_client, fake_radicale) -> None:
     )
     assert "Turn on" in off.text
     assert ">Off<" in off.text
-    assert client.get(f"/api/sources/{source_id}").json()["collection_path"]
+    assert f"/owner/{source_id}/" in workplace.text
 
     calendars = client.get("/calendars")
     assert "blue" in calendars.text
@@ -265,12 +265,22 @@ def test_admin_pages_and_field_errors(hub_client, fake_radicale) -> None:
     assert "Home" in calendars.text
     assert "<form" not in calendars.text
 
-    info = client.get("/api/caldav-info").json()
-    assert info["host"] == "localhost:8443"
-    assert info["username"] == "owner"
-    assert info["collections"][0]["color_name"] == "blue"
-    assert "password" not in info
-    assert INTERNAL_USER not in str(info)
+    home_after = client.get("/")
+    assert "localhost:8443" in home_after.text
+    assert ">owner<" in home_after.text
+    assert "blue" in home_after.text
+    assert SECRET_PASSWORD not in home_after.text
+    assert INTERNAL_USER not in home_after.text
+
+    removed = client.post(
+        f"/sources/{source_id}/delete",
+        data={"confirm": "true"},
+        headers=HX,
+    )
+    assert removed.status_code == 200
+    assert "Home" not in removed.text
+    assert ("delete", f"/owner/{source_id}/") in fake.calls
+    assert client.get(f"/sources/{source_id}").status_code == 404
 
 
 def test_dutch_ui_keeps_english_json(hub_client) -> None:

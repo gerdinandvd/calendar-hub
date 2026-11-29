@@ -11,7 +11,7 @@ from tests.fakes import FakeRadicale
 
 from app.db.models import Base
 from app.db.session import make_engine
-from app.main import create_app
+from app.main import bind_calendar_store, create_app
 from app.mcp.runtime import bind as bind_mcp
 
 SECRET_KEY = base64.urlsafe_b64encode(b"calendar-hub-local-dev-key-32b!!").decode()
@@ -46,8 +46,7 @@ def hub_client(
     client = TestClient(create_app())
     client.__enter__()
     client.app.state.scheduler.pause()
-    client.app.state.radicale = fake_radicale
-    client.app.state.scheduler.radicale = fake_radicale
+    bind_calendar_store(client.app, fake_radicale)
     bind_mcp(client.app.state.engine, fake_radicale, client.app.state.agent_confirms)
     try:
         yield client

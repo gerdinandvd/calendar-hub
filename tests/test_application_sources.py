@@ -1,0 +1,252 @@
+"""Layer-1 domain source rules and Layer-2 SourceService private lifecycle."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.engine import Engine
+from tests.fakes import FakeRadicale
+
+from app.adapters.sqlite import SqliteUnitOfWork, initialize_schema
+from app.application.sources import SourceService
+from app.config import Settings
+from app.domain.errors import (
+    CalendarStoreError,
+    CapacityError,
+    ConfigurationError,
+    ConflictError,
+    NotFoundError,
+    ValidationError,
+)
+from app.domain.sources import (
+    collection_url,
+    private_collection_path,
+    require_owner_and_host,
+    validate_private_create,
+    validate_private_update,
+)
+from app.domain.types import SyncStatus
+
+
+@dataclass
+class FakeClock:
+    stamp: str = "2026-01-01T00:00:00Z"
+
+    def now(self):
+        from datetime import UTC, datetime
+
+        return datetime(2026, 1, 1, tzinfo=UTC)
+
+    def utc_stamp(self) -> str:
+        return self.stamp
+
+
+@dataclass
+class FakeAudit:
+    calls: list[tuple[str, str, str]] = field(default_factory=list)
+
+    def log_mutation(self, *, actor: str, source_id: str, message: str) -> None:
+        self.calls.append((actor, source_id, message))
+
+
+def _settings(**overrides) -> Settings:
+    values = {
+        "sqlite_path": __import__("pathlib").Path("hub.sqlite"),
+        "host": "localhost:8443",
+        "user": "owner",
+        "radicale_url": "http://radicale:5232",
+        "radicale_internal_user": "internal",
+        "radicale_internal_password": "secret",
+        "secret_key": "",
+        "ics_timeout": 30.0,
+        "litestream_status_path": "",
+        "litestream_heartbeat_path": "",
+        "kopia_status_path": "",
+    }
+    values.update(overrides)
+    return Settings(**values)
+
+
+def _service(
+    engine: Engine, store: FakeRadicale | None = None
+) -> tuple[SourceService, FakeRadicale, FakeAudit]:
+    initialize_schema(engine)
+    fake = store or FakeRadicale()
+    audit = FakeAudit()
+    service = SourceService(
+        uow=SqliteUnitOfWork(engine),
+        calendar_store=fake,
+        clock=FakeClock(),
+        audit=audit,
+        settings=_settings(),
+    )
+    return service, fake, audit
+
+
+def test_validate_private_create_rejects_blank_name() -> None:
+    with pytest.raises(ValidationError) as raised:
+        validate_private_create("  ", None, True)
+    assert raised.value.fields["name"] == "empty_name"
+
+
+def test_validate_private_create_rejects_bad_timezone() -> None:
+    with pytest.raises(ValidationError) as raised:
+        validate_private_create("Home", "Not/AZone", True)
+    assert raised.value.fields["timezone"] == "invalid_timezone"
+
+
+def test_validate_private_update_rejects_blank_name() -> None:
+    with pytest.raises(ValidationError) as raised:
+        validate_private_update("", None, None)
+    assert raised.value.fields["name"] == "empty_name"
+
+
+def test_private_collection_path_and_url() -> None:
+    path = private_collection_path("owner", "abc-123")
+    assert path == "/owner/abc-123/"
+    assert collection_url("localhost:8443", path) == (
+        "https://localhost:8443/radicale/owner/abc-123/"
+    )
+
+
+def test_require_owner_and_host() -> None:
+    assert require_owner_and_host("owner", "host") == ("owner", "host")
+    with pytest.raises(ConfigurationError) as raised:
+        require_owner_and_host("", "host")
+    assert raised.value.code == "owner_not_configured"
+    with pytest.raises(ConfigurationError) as raised:
+        require_owner_and_host("owner", "")
+    assert raised.value.code == "host_not_configured"
+
+
+def test_create_list_get_private_source(db_engine: Engine) -> None:
+    service, fake, audit = _service(db_engine)
+    created = service.create_private(name="Home", enabled=False)
+    assert created.kind == "private"
+    assert created.kind_label == "Private"
+    assert created.color == "#1a73e8"
+    assert created.color_name == "blue"
+    assert created.enabled == 0
+    assert created.timezone == "Europe/Amsterdam"
+    assert created.status == "na"
+    assert created.collection_path == f"/owner/{created.id}/"
+    assert created.collection_url.endswith(created.collection_path)
+    assert fake.calls == [("create", created.collection_path, "Home", "#1a73e8")]
+    assert audit.calls == [("owner", created.id, "created source")]
+
+    listed = service.list_sources()
+    assert len(listed) == 1
+    assert listed[0].id == created.id
+    found = service.get_source(created.id)
+    assert found is not None
+    assert found.name == "Home"
+
+
+def test_rename_updates_radicale_and_rolls_back_on_conflict(db_engine: Engine) -> None:
+    service, fake, _audit = _service(db_engine)
+    first = service.create_private(name="Home")
+    second = service.create_private(name="Other")
+    renamed = service.update_private(first.id, name="Home renamed")
+    assert renamed.name == "Home renamed"
+    assert fake.calls[-1] == (
+        "proppatch",
+        first.collection_path,
+        "Home renamed",
+        "#1a73e8",
+    )
+    with pytest.raises(ConflictError):
+        service.update_private(second.id, name="Home renamed")
+
+
+def test_timezone_only_update_skips_radicale(db_engine: Engine) -> None:
+    service, fake, _audit = _service(db_engine)
+    created = service.create_private(name="Home")
+    before = len(fake.calls)
+    updated = service.update_private(created.id, timezone_name="Europe/Berlin")
+    assert updated.timezone == "Europe/Berlin"
+    assert len(fake.calls) == before
+
+
+def test_set_enabled_and_confirm_delete_cascades(db_engine: Engine) -> None:
+    service, fake, audit = _service(db_engine)
+    created = service.create_private(name="Home", enabled=False)
+    enabled = service.set_enabled(created.id, enabled=True)
+    assert enabled.enabled == 1
+    assert all(call[0] != "proppatch" for call in fake.calls)
+
+    with pytest.raises(ValidationError) as raised:
+        service.delete_source(created.id, confirm=False)
+    assert raised.value.code == "confirm_required"
+
+    with service._uow.begin() as tx:
+        tx.secrets.set_ics_authorization(created.id, "cipher")
+        tx.mappings.remember(created.id, "ext", "uid", "v1", "2026-01-01T00:00:00Z")
+
+    service.delete_source(created.id, confirm=True)
+    assert ("delete", created.collection_path) in fake.calls
+    assert ("owner", created.id, "deleted source") in audit.calls
+    assert service.get_source(created.id) is None
+    with db_engine.connect() as connection:
+        assert connection.execute(text("SELECT count(*) FROM sources")).scalar() == 0
+        assert (
+            connection.execute(text("SELECT count(*) FROM sync_states")).scalar() == 0
+        )
+        assert (
+            connection.execute(text("SELECT count(*) FROM source_secrets")).scalar()
+            == 0
+        )
+        assert (
+            connection.execute(text("SELECT count(*) FROM event_mappings")).scalar()
+            == 0
+        )
+
+
+def test_capacity_and_duplicate_name(db_engine: Engine) -> None:
+    service, fake, _audit = _service(db_engine)
+    service.create_private(name="Home")
+    with pytest.raises(ConflictError):
+        service.create_private(name="Home")
+    for number in range(19):
+        service.create_private(name=f"Source {number}")
+    with pytest.raises(CapacityError):
+        service.create_private(name="Source 20")
+    assert len([call for call in fake.calls if call[0] == "create"]) == 20
+
+
+def test_radicale_create_failure_leaves_no_row(db_engine: Engine) -> None:
+    service, fake, _audit = _service(db_engine)
+    fake.fail_create = True
+    with pytest.raises(CalendarStoreError) as raised:
+        service.create_private(name="Away")
+    assert raised.value.operation == "create"
+    assert service.list_sources() == []
+
+
+def test_missing_source_raises_not_found(db_engine: Engine) -> None:
+    service, _fake, _audit = _service(db_engine)
+    with pytest.raises(NotFoundError):
+        service.update_private("missing", name="Nope")
+    with pytest.raises(NotFoundError):
+        service.delete_source("missing", confirm=True)
+
+
+def test_caldav_info(db_engine: Engine) -> None:
+    service, _fake, _audit = _service(db_engine)
+    created = service.create_private(name="Home")
+    info = service.build_caldav_info()
+    assert info.host == "localhost:8443"
+    assert info.username == "owner"
+    assert info.collections[0].name == "Home"
+    assert info.collections[0].url == created.collection_url
+    assert info.collections[0].color_name == "blue"
+
+
+def test_private_sync_status_is_na(db_engine: Engine) -> None:
+    service, _fake, _audit = _service(db_engine)
+    created = service.create_private(name="Home")
+    with service._uow.begin() as tx:
+        state = tx.sync_states.get(created.id)
+    assert state is not None
+    assert state.status is SyncStatus.NA
