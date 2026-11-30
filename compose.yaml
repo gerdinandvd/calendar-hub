@@ -9,9 +9,8 @@ services:
       HUB_INTERNAL_PASSWORD: ${HUB_INTERNAL_PASSWORD:?HUB_INTERNAL_PASSWORD is required}
       HUB_SECRET_KEY: ${HUB_SECRET_KEY:?HUB_SECRET_KEY is required}
       HUB_PROXY_SECRET: ${HUB_PROXY_SECRET:?HUB_PROXY_SECRET is required}
-      # Empty default: do not trust X-Forwarded-* from Docker siblings. Set to the
-      # Caddy→hub peer CIDR only when that peer is pinned (never blanket RFC1918).
-      HUB_TRUSTED_PROXIES: ${HUB_TRUSTED_PROXIES:-}
+      # Trust only the pinned Caddy peer on the internal network (not RFC1918).
+      HUB_TRUSTED_PROXIES: ${HUB_TRUSTED_PROXIES:-172.28.0.10/32}
       HUB_ICS_TIMEOUT: ${HUB_ICS_TIMEOUT:-30}
       HUB_RADICALE_URL: http://radicale:5232
       HUB_LITESTREAM_STATUS_PATH: /status/litestream-sync
@@ -86,7 +85,8 @@ services:
       - caddy-config:/config
     entrypoint: ["/bin/sh", "/usr/local/bin/calendar-hub-caddy.sh"]
     networks:
-      - internal
+      internal:
+        ipv4_address: 172.28.0.10
     healthcheck:
       test:
         [
@@ -161,6 +161,9 @@ services:
 
 networks:
   internal:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
 
 volumes:
   hub-data:

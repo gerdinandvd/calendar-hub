@@ -10,6 +10,10 @@ from app.domain.net import failed_auth_key
 from app.main import create_app
 from app.proxy import client_ip, parse_cidrs
 
+# Matches compose.yaml: pinned Caddy peer on the fixed internal subnet.
+_CADDY_PEER = "172.28.0.10"
+_SIBLING_PEER = "172.28.0.50"
+
 
 def _client(
     tmp_path: Path,
@@ -78,17 +82,17 @@ def test_spoofed_xff_does_not_rotate_failed_auth_buckets(
 def test_production_default_trust_blocks_docker_sibling_xff_rotation(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Compose ships empty HUB_TRUSTED_PROXIES so flat-network siblings cannot rotate XFF."""
+    """Compose trusts only the pinned Caddy IP; siblings cannot rotate XFF buckets."""
 
-    # Clear any inherited trust; empty matches the production compose default.
-    monkeypatch.delenv("HUB_TRUSTED_PROXIES", raising=False)
     with _client(
         tmp_path,
         monkeypatch,
-        peer=("172.18.0.5", 50000),  # typical Docker-network sibling peer
-        HUB_TRUSTED_PROXIES="",
+        peer=(_SIBLING_PEER, 50000),
+        HUB_TRUSTED_PROXIES=f"{_CADDY_PEER}/32",
     ) as client:
-        assert client.app.state.settings.trusted_proxies == frozenset()
+        assert client.app.state.settings.trusted_proxies == frozenset(
+            {f"{_CADDY_PEER}/32"}
+        )
         client.app.state.failed_auth_rates.limit = 2
         for index in range(2):
             resp = client.post(
@@ -110,6 +114,14 @@ def test_production_default_trust_blocks_docker_sibling_xff_rotation(
         )
         assert throttled.status_code == 429
         assert throttled.json()["error"] == "rate_limited"
+
+
+def test_empty_trust_leaves_settings_without_proxies(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("HUB_TRUSTED_PROXIES", raising=False)
+    with _client(tmp_path, monkeypatch, HUB_TRUSTED_PROXIES="") as client:
+        assert client.app.state.settings.trusted_proxies == frozenset()
 
 
 def test_proxy_secret_required_for_ui_and_tokens(tmp_path: Path, monkeypatch) -> None:
@@ -167,6 +179,49 @@ def test_proxy_secret_required_for_ui_and_tokens(tmp_path: Path, monkeypatch) ->
     ) as loopback:
         health = loopback.get("/api/health")
         assert health.status_code == 200
+
+
+def test_pinned_caddy_peer_honors_forwarded_proto_for_https_origin(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Production default trusts the pinned Caddy IP so browser https Origin works."""
+
+    with _client(
+        tmp_path,
+        monkeypatch,
+        peer=(_CADDY_PEER, 50000),
+        HUB_TRUSTED_PROXIES=f"{_CADDY_PEER}/32",
+    ) as client:
+        hits = {"ui": 0}
+
+        @client.app.post("/ui-probe")
+        def ui_probe() -> dict[str, bool]:
+            hits["ui"] += 1
+            return {"ok": True}
+
+        rejected = client.post(
+            "/ui-probe",
+            headers={
+                "HX-Request": "true",
+                "Host": "cal.example",
+                "X-Forwarded-Proto": "https",
+                "Origin": "http://cal.example",
+            },
+        )
+        assert rejected.status_code == 403
+        assert hits["ui"] == 0
+
+        accepted = client.post(
+            "/ui-probe",
+            headers={
+                "HX-Request": "true",
+                "Host": "cal.example",
+                "X-Forwarded-Proto": "https",
+                "Origin": "https://cal.example",
+            },
+        )
+        assert accepted.status_code == 200
+        assert hits["ui"] == 1
 
 
 def test_trusted_proxy_honors_forwarded_proto_for_origin(

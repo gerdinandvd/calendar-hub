@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from dateutil.rrule import rrulestr
+from dateutil.rrule import rrule, rrulestr
 
 from app.domain.time_values import rrule_safe
 from app.domain.types import CalendarEvent, CalendarObject, Mark, Occurrence
@@ -140,10 +140,10 @@ def _occurrence_starts(
         text = rule if rule.upper().startswith("RRULE:") else f"RRULE:{rule}"
         try:
             parsed = rrulestr(text, dtstart=dtstart)
-            # Cap infinite rules at the window end so unsatisfiable patterns
-            # (e.g. Feb 30) terminate inside dateutil instead of spinning in one
-            # next(). Skip when COUNT is set to avoid the count+until deprecation.
-            if hasattr(parsed, "replace") and getattr(parsed, "_count", None) is None:
+            # Cap infinite rrule objects at the window end so unsatisfiable
+            # patterns (e.g. Feb 30) terminate inside dateutil. rruleset has no
+            # replace(); COUNT already bounds generation (avoid count+until).
+            if isinstance(parsed, rrule) and getattr(parsed, "_count", None) is None:
                 parsed = parsed.replace(until=bound_end)
         except (ValueError, TypeError, OverflowError):
             continue
