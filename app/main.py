@@ -107,16 +107,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.calendar_store = calendar_store
     app.state.radicale = calendar_store
+    coordinator = InProcessSyncCoordinator(engine=engine, clock=clock, audit=audit)
+    app.state.coordinator = coordinator
     app.state.source_service = SourceService(
         uow=cast(Any, uow),
         calendar_store=calendar_store,
         clock=clock,
         audit=audit,
         settings=settings,
+        coordinator=coordinator,
         cipher=cipher,
     )
-    coordinator = InProcessSyncCoordinator(engine=engine, clock=clock, audit=audit)
-    app.state.coordinator = coordinator
     app.state.ics_sync_service = IcsSyncService(
         uow=cast(Any, uow),
         calendar_store=calendar_store,
@@ -158,6 +159,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             mcp_asgi, agent_service=app.state.agent_service
         )
         coordinator.arm()
+        app.state.ics_sync_service.reset_stuck_running()
         heartbeat = Heartbeat()
         app.state.heartbeat = heartbeat
         heartbeat.start()

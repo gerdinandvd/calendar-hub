@@ -31,6 +31,50 @@ from app.domain.types import (
 _KNOWN_KINDS = frozenset(item.value for item in SourceKind)
 
 
+def map_integrity_error(exc: IntegrityError) -> ConflictError:
+    """Map SQLite IntegrityError to a ConflictError with a distinct code."""
+
+    detail = " ".join(str(part) for part in getattr(exc, "args", ()) if part)
+    orig = getattr(exc, "orig", None)
+    if orig is not None:
+        detail = f"{detail} {orig}".strip()
+    lowered = detail.lower()
+    if "foreign key" in lowered:
+        return ConflictError(
+            "Related record is missing.",
+            code="foreign_key",
+        )
+    if "sources.name" in lowered:
+        return ConflictError(
+            "That name is already in use.",
+            field="name",
+            code="name_in_use",
+        )
+    if "collection_path" in lowered:
+        return ConflictError(
+            "That collection path is already in use.",
+            code="collection_path_in_use",
+        )
+    if "token_hash" in lowered:
+        return ConflictError(
+            "That token already exists.",
+            code="token_hash_in_use",
+        )
+    if (
+        "uq_mapping_source_external" in lowered
+        or "external_id" in lowered
+        or "event_mappings" in lowered
+    ):
+        return ConflictError(
+            "That external id is already mapped.",
+            code="mapping_external_id_in_use",
+        )
+    return ConflictError(
+        "The change conflicts with current data.",
+        code="constraint_violation",
+    )
+
+
 def _source_record(row: SourceRow) -> SourceRecord | None:
     if row.kind not in _KNOWN_KINDS:
         return None
@@ -413,10 +457,6 @@ class SqliteUnitOfWork:
             with session.begin():
                 yield tx
         except IntegrityError as exc:
-            raise ConflictError(
-                "That name is already in use.",
-                field="name",
-                code="name_in_use",
-            ) from exc
+            raise map_integrity_error(exc) from exc
         finally:
             session.close()

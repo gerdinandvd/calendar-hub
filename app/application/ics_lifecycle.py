@@ -115,76 +115,85 @@ class IcsLifecycleMixin:
     ) -> SourceView:
         validate_private_update(name, timezone_name, enabled)
         host = require_owner_and_host(self._settings.user, self._settings.host)[1]
-        current, auth_set = self._load_ics_current(source_id)
-        ready, header_action, header_cipher = self._prepare_ics_update(
-            current,
-            ics_url=ics_url,
-            ics_allow_http=ics_allow_http,
-            poll_seconds=poll_seconds,
-            ics_authorization_header=ics_authorization_header,
-            clear_ics_authorization=clear_ics_authorization,
-        )
-        new_name = current.name if name is None else name.strip()
-        new_zone = current.timezone if timezone_name is None else timezone_name.strip()
-        new_enabled = current.enabled if enabled is None else enabled
-        renamed = new_name != current.name
-        if renamed:
-            self._rename_collection(source_id, current, new_name)
-        stamp = self._clock.utc_stamp()
-        updated = SourceRecord(
-            id=source_id,
-            kind=SourceKind.ICS,
-            name=new_name,
-            color=current.color,
-            collection_path=current.collection_path,
-            enabled=new_enabled,
-            timezone=new_zone,
-            created_at=current.created_at,
-            updated_at=stamp,
-            poll_seconds=(
-                ready.poll_seconds if ready is not None else current.poll_seconds
-            ),
-            ics_url=ready.url if ready is not None else current.ics_url,
-            ics_allow_http=(
-                ready.allow_http if ready is not None else current.ics_allow_http
-            ),
-        )
-        drop_cursor = new_zone != current.timezone or (
-            ready is not None and ready.url != current.ics_url
-        )
-        if header_action != "keep":
-            drop_cursor = True
-        try:
-            auth_set = self._persist_ics_update(
-                source_id,
-                updated,
-                header_action=header_action,
-                header_cipher=header_cipher,
-                drop_cursor=drop_cursor,
-                auth_set=auth_set,
+        with self._coordinator.acquire(source_id, wait=False):
+            current, auth_set = self._load_ics_current(source_id)
+            ready, header_action, header_cipher = self._prepare_ics_update(
+                current,
+                ics_url=ics_url,
+                ics_allow_http=ics_allow_http,
+                poll_seconds=poll_seconds,
+                ics_authorization_header=ics_authorization_header,
+                clear_ics_authorization=clear_ics_authorization,
             )
-            state = self._load_sync_state(source_id)
-        except NotFoundError:
+            new_name = current.name if name is None else name.strip()
+            new_zone = (
+                current.timezone if timezone_name is None else timezone_name.strip()
+            )
+            new_enabled = current.enabled if enabled is None else enabled
+            renamed = new_name != current.name
             if renamed:
-                self._restore_name(current.collection_path, current.name, current.color)
-            raise
-        except ConflictError:
-            if renamed:
-                self._restore_name(current.collection_path, current.name, current.color)
-            raise
-        except Exception:
-            if renamed:
-                self._restore_name(current.collection_path, current.name, current.color)
-            raise
-        self._audit.log_mutation(
-            actor=actor, source_id=source_id, message="updated source"
-        )
-        return self._view(
-            updated,
-            state or SyncStateRecord(source_id=source_id, status=SyncStatus.IDLE),
-            host,
-            authorization_set=auth_set,
-        )
+                self._rename_collection(source_id, current, new_name)
+            stamp = self._clock.utc_stamp()
+            updated = SourceRecord(
+                id=source_id,
+                kind=SourceKind.ICS,
+                name=new_name,
+                color=current.color,
+                collection_path=current.collection_path,
+                enabled=new_enabled,
+                timezone=new_zone,
+                created_at=current.created_at,
+                updated_at=stamp,
+                poll_seconds=(
+                    ready.poll_seconds if ready is not None else current.poll_seconds
+                ),
+                ics_url=ready.url if ready is not None else current.ics_url,
+                ics_allow_http=(
+                    ready.allow_http if ready is not None else current.ics_allow_http
+                ),
+            )
+            drop_cursor = new_zone != current.timezone or (
+                ready is not None and ready.url != current.ics_url
+            )
+            if header_action != "keep":
+                drop_cursor = True
+            try:
+                auth_set = self._persist_ics_update(
+                    source_id,
+                    updated,
+                    header_action=header_action,
+                    header_cipher=header_cipher,
+                    drop_cursor=drop_cursor,
+                    auth_set=auth_set,
+                )
+                state = self._load_sync_state(source_id)
+            except NotFoundError:
+                if renamed:
+                    self._restore_name(
+                        current.collection_path, current.name, current.color
+                    )
+                raise
+            except ConflictError:
+                if renamed:
+                    self._restore_name(
+                        current.collection_path, current.name, current.color
+                    )
+                raise
+            except Exception:
+                if renamed:
+                    self._restore_name(
+                        current.collection_path, current.name, current.color
+                    )
+                raise
+            self._audit.log_mutation(
+                actor=actor, source_id=source_id, message="updated source"
+            )
+            return self._view(
+                updated,
+                state or SyncStateRecord(source_id=source_id, status=SyncStatus.IDLE),
+                host,
+                authorization_set=auth_set,
+            )
 
     def _load_ics_current(self: Any, source_id: str) -> tuple[SourceRecord, bool]:
         with self._uow.begin() as tx:

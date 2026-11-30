@@ -6,7 +6,7 @@ import logging
 import re
 import socket
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -42,6 +42,7 @@ from app.domain.types import (
     FeedCursor,
     FeedSnapshot,
     NotModified,
+    SyncStatus,
 )
 
 
@@ -178,6 +179,7 @@ def _service(
         clock=clock,
         audit=audit,
         settings=settings,
+        coordinator=coordinator,
         cipher=FakeCipher(),
     )
     sync = IcsSyncService(
@@ -656,3 +658,45 @@ def test_start_sync_rejects_private_disabled_busy_and_tick_runs_due(
     assert sync.due_source_ids(
         datetime(2026, 1, 1, 0, 0, tzinfo=UTC) + timedelta(minutes=2)
     ) == [ics.id]
+
+
+def test_reset_stuck_running_allows_due_and_manual_sync(db_engine: Engine) -> None:
+    sync, sources, _store, feed, coordinator = _service(db_engine)
+    created = sources.create_ics(
+        name="Feed",
+        ics_url="https://example.com/feed.ics",
+        poll_seconds=60,
+    )
+    uow = SqliteUnitOfWork(db_engine)
+    with uow.begin() as tx:
+        state = tx.sync_states.get(created.id)
+        assert state is not None
+        tx.sync_states.save(replace(state, status=SyncStatus.RUNNING))
+
+    assert sync.due_source_ids(datetime(2026, 1, 1, 0, 2, tzinfo=UTC)) == []
+    assert sync.reset_stuck_running() == 1
+    stuck = source_state(db_engine, created.id)
+    assert stuck["status"] == "error"
+    assert stuck["last_error_message"] == PROCESS_STOPPED
+    assert sync.reset_stuck_running() == 0
+    assert created.id in sync.due_source_ids(datetime(2026, 1, 1, 0, 2, tzinfo=UTC))
+
+    feed.result = FeedSnapshot(
+        objects=(_object("one"),), etag='"e1"', last_modified=None
+    )
+    sync.start_sync(created.id)
+    assert coordinator.wait_for(created.id, timeout=2) == "ok"
+
+
+def test_start_sync_prepare_sees_disabled_under_lock(db_engine: Engine) -> None:
+    sync, sources, _store, feed, _coordinator = _service(db_engine)
+    created = sources.create_ics(
+        name="Feed",
+        ics_url="https://example.com/feed.ics",
+        poll_seconds=60,
+    )
+    sources.set_enabled(created.id, enabled=False)
+    with pytest.raises(ValidationError) as raised:
+        sync.start_sync(created.id)
+    assert raised.value.code == "sync_disabled"
+    assert feed.calls == []

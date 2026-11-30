@@ -24,8 +24,9 @@ class SyncCoordinator(Protocol):
         *,
         actor: str,
         work: Callable[[], ImportResult | RunStats],
+        prepare: Callable[[], None] | None = None,
     ) -> None:
-        """Mark running and continue work on a background thread."""
+        """Hold the slot, run optional prepare, mark running, then work in a thread."""
         ...
 
     def run(

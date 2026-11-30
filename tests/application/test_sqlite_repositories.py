@@ -178,3 +178,78 @@ def test_token_repository_stores_hash_lists_and_revokes(db_engine) -> None:
         revoked = tx.tokens.get("tok-1")
         assert revoked is not None
         assert revoked.revoked_at == "2026-01-02T00:00:00Z"
+
+
+def test_integrity_errors_map_to_distinct_codes(db_engine) -> None:
+    from app.adapters.sqlite.models import EventMappingRow
+
+    uow = SqliteUnitOfWork(db_engine)
+    with uow.begin() as tx:
+        tx.sources.add(_source("src-1", name="Unique"))
+        tx.tokens.add(
+            AgentTokenRecord(
+                id="tok-1",
+                name="Agent",
+                token_hash="same-hash",
+                token_prefix="ch_abc",
+                scopes=frozenset({"calendars:read"}),
+                created_at="2026-01-01T00:00:00Z",
+            )
+        )
+
+    with pytest.raises(ConflictError) as name_exc:
+        with uow.begin() as tx:
+            tx.sources.add(_source("src-2", name="Unique"))
+    assert name_exc.value.code == "name_in_use"
+    assert name_exc.value.field == "name"
+
+    with pytest.raises(ConflictError) as path_exc:
+        with uow.begin() as tx:
+            tx.sources.add(
+                replace(
+                    _source("src-3", name="Other"),
+                    collection_path="/owner/ics-src-1/",
+                )
+            )
+    assert path_exc.value.code == "collection_path_in_use"
+
+    with pytest.raises(ConflictError) as token_exc:
+        with uow.begin() as tx:
+            tx.tokens.add(
+                AgentTokenRecord(
+                    id="tok-2",
+                    name="Other",
+                    token_hash="same-hash",
+                    token_prefix="ch_def",
+                    scopes=frozenset({"calendars:read"}),
+                    created_at="2026-01-01T00:00:00Z",
+                )
+            )
+    assert token_exc.value.code == "token_hash_in_use"
+
+    with pytest.raises(ConflictError) as fk_exc:
+        with uow.begin() as tx:
+            tx.sync_states.add(
+                SyncStateRecord(source_id="missing-src", status=SyncStatus.IDLE)
+            )
+    assert fk_exc.value.code == "foreign_key"
+    assert "already in use" not in str(fk_exc.value).lower()
+
+    with uow.begin() as tx:
+        tx.mappings.remember("src-1", "ext-1", "uid-1", "v1", "2026-01-01T00:00:00Z")
+
+    with pytest.raises(ConflictError) as mapping_exc:
+        with uow.begin() as tx:
+            session = tx.mappings._session  # noqa: SLF001 — force unique violation
+            session.add(
+                EventMappingRow(
+                    id="map-dup",
+                    source_id="src-1",
+                    external_id="ext-1",
+                    ical_uid="uid-other",
+                    external_version="v2",
+                    last_synced_at="2026-01-02T00:00:00Z",
+                    deleted_at=None,
+                )
+            )
+    assert mapping_exc.value.code == "mapping_external_id_in_use"

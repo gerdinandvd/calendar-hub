@@ -42,6 +42,7 @@ from app.ports.repositories import (
     SyncStateRepository,
     TokenRepository,
 )
+from app.ports.sync import SyncCoordinator
 from app.ports.system import AuditLogger, Cipher, Clock
 
 
@@ -104,6 +105,7 @@ class SourceService(IcsLifecycleMixin):
         clock: Clock,
         audit: AuditLogger,
         settings: Settings,
+        coordinator: SyncCoordinator,
         cipher: Cipher | None = None,
     ) -> None:
         self._uow = uow
@@ -111,6 +113,7 @@ class SourceService(IcsLifecycleMixin):
         self._clock = clock
         self._audit = audit
         self._settings = settings
+        self._coordinator = coordinator
         self._cipher = cipher
 
     def create_private(
@@ -168,80 +171,81 @@ class SourceService(IcsLifecycleMixin):
     ) -> SourceView:
         validate_private_update(name, timezone_name, enabled)
         _owner, host = require_owner_and_host(self._settings.user, self._settings.host)
-        with self._uow.begin() as tx:
-            current = tx.sources.get(source_id)
-            if current is None:
-                raise NotFoundError("Not found.")
-            if current.kind is not SourceKind.PRIVATE:
-                raise ValidationError(
-                    "Those fields are only for a private source.",
-                    code="not_private",
-                )
-            current_name = current.name
-            current_zone = current.timezone
-            current_enabled = current.enabled
-            current_path = current.collection_path
-            current_color = current.color
-            current_created = current.created_at
-        new_name = current_name if name is None else name.strip()
-        new_zone = current_zone if timezone_name is None else timezone_name.strip()
-        new_enabled = current_enabled if enabled is None else enabled
-        renamed = new_name != current_name
-        if renamed:
+        with self._coordinator.acquire(source_id, wait=False):
             with self._uow.begin() as tx:
-                other = tx.sources.get_by_name(new_name)
-                if other is not None and other.id != source_id:
-                    raise ConflictError(
-                        "That name is already in use.",
-                        field="name",
-                        code="name_in_use",
-                    )
-            try:
-                self._store.update_properties(current_path, new_name, current_color)
-            except CalendarStoreError as exc:
-                raise CalendarStoreError(
-                    "The calendar could not be saved.",
-                    operation="update",
-                ) from exc
-        stamp = self._clock.utc_stamp()
-        updated = SourceRecord(
-            id=source_id,
-            kind=SourceKind.PRIVATE,
-            name=new_name,
-            color=current_color,
-            collection_path=current_path,
-            enabled=new_enabled,
-            timezone=new_zone,
-            created_at=current_created,
-            updated_at=stamp,
-        )
-        try:
-            with self._uow.begin() as tx:
-                row = tx.sources.get(source_id)
-                if row is None:
+                current = tx.sources.get(source_id)
+                if current is None:
                     raise NotFoundError("Not found.")
-                tx.sources.save(updated)
-                state = tx.sync_states.get(source_id)
-        except NotFoundError:
+                if current.kind is not SourceKind.PRIVATE:
+                    raise ValidationError(
+                        "Those fields are only for a private source.",
+                        code="not_private",
+                    )
+                current_name = current.name
+                current_zone = current.timezone
+                current_enabled = current.enabled
+                current_path = current.collection_path
+                current_color = current.color
+                current_created = current.created_at
+            new_name = current_name if name is None else name.strip()
+            new_zone = current_zone if timezone_name is None else timezone_name.strip()
+            new_enabled = current_enabled if enabled is None else enabled
+            renamed = new_name != current_name
             if renamed:
-                self._restore_name(current_path, current_name, current_color)
-            raise
-        except ConflictError:
-            if renamed:
-                self._restore_name(current_path, current_name, current_color)
-            raise
-        except Exception:
-            if renamed:
-                self._restore_name(current_path, current_name, current_color)
-            raise
-        self._audit.log_mutation(
-            actor=actor, source_id=source_id, message="updated source"
-        )
-        return self._view(
-            updated,
-            state or SyncStateRecord(source_id=source_id, status=SyncStatus.NA),
-            host,
-        )
+                with self._uow.begin() as tx:
+                    other = tx.sources.get_by_name(new_name)
+                    if other is not None and other.id != source_id:
+                        raise ConflictError(
+                            "That name is already in use.",
+                            field="name",
+                            code="name_in_use",
+                        )
+                try:
+                    self._store.update_properties(current_path, new_name, current_color)
+                except CalendarStoreError as exc:
+                    raise CalendarStoreError(
+                        "The calendar could not be saved.",
+                        operation="update",
+                    ) from exc
+            stamp = self._clock.utc_stamp()
+            updated = SourceRecord(
+                id=source_id,
+                kind=SourceKind.PRIVATE,
+                name=new_name,
+                color=current_color,
+                collection_path=current_path,
+                enabled=new_enabled,
+                timezone=new_zone,
+                created_at=current_created,
+                updated_at=stamp,
+            )
+            try:
+                with self._uow.begin() as tx:
+                    row = tx.sources.get(source_id)
+                    if row is None:
+                        raise NotFoundError("Not found.")
+                    tx.sources.save(updated)
+                    state = tx.sync_states.get(source_id)
+            except NotFoundError:
+                if renamed:
+                    self._restore_name(current_path, current_name, current_color)
+                raise
+            except ConflictError:
+                if renamed:
+                    self._restore_name(current_path, current_name, current_color)
+                raise
+            except Exception:
+                if renamed:
+                    self._restore_name(current_path, current_name, current_color)
+                raise
+            self._audit.log_mutation(
+                actor=actor, source_id=source_id, message="updated source"
+            )
+            return self._view(
+                updated,
+                state or SyncStateRecord(source_id=source_id, status=SyncStatus.NA),
+                host,
+            )
 
     def set_enabled(
         self,
@@ -276,28 +280,32 @@ class SourceService(IcsLifecycleMixin):
                 "Deletion requires confirmation.",
                 code="confirm_required",
             )
-        with self._uow.begin() as tx:
-            current = tx.sources.get(source_id)
-            if current is None:
-                raise NotFoundError("Not found.")
-            if current.kind not in {SourceKind.PRIVATE, SourceKind.ICS}:
-                raise ValidationError(
-                    "Those fields are only for a private or ICS source.",
-                    code="unsupported_kind",
-                )
-            path = current.collection_path
-        try:
-            self._store.delete_collection(path)
-        except CalendarStoreError as exc:
-            raise CalendarStoreError(
-                "The calendar could not be deleted.",
-                operation="delete",
-            ) from exc
-        with self._uow.begin() as tx:
-            tx.sources.delete(source_id)
-        self._audit.log_mutation(
-            actor=actor, source_id=source_id, message="deleted source"
-        )
+        with self._coordinator.acquire(source_id, wait=False):
+            with self._uow.begin() as tx:
+                current = tx.sources.get(source_id)
+                if current is None:
+                    raise NotFoundError("Not found.")
+                if current.kind not in {SourceKind.PRIVATE, SourceKind.ICS}:
+                    raise ValidationError(
+                        "Those fields are only for a private or ICS source.",
+                        code="unsupported_kind",
+                    )
+                path = current.collection_path
+            try:
+                self._store.delete_collection(path)
+            except CalendarStoreError as exc:
+                raise CalendarStoreError(
+                    "The calendar could not be deleted.",
+                    operation="delete",
+                ) from exc
+            with self._uow.begin() as tx:
+                row = tx.sources.get(source_id)
+                if row is None:
+                    return
+                tx.sources.delete(source_id)
+            self._audit.log_mutation(
+                actor=actor, source_id=source_id, message="deleted source"
+            )
 
     def get_source(self, source_id: str) -> SourceView | None:
         try:
