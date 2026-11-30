@@ -244,7 +244,12 @@ def select_due_source_ids(
     states: dict[str, SyncStateRecord],
     now: datetime,
 ) -> list[str]:
-    """Return ICS source ids whose poll interval has elapsed."""
+    """Return ICS source ids whose poll interval has elapsed.
+
+    Due time is measured from the later of last_success_at and last_error_at so
+    a failing feed backs off for a full poll_seconds instead of retrying every
+    scheduler tick.
+    """
 
     moment = now.astimezone(UTC) if now.tzinfo is not None else now.replace(tzinfo=UTC)
     chosen: list[str] = []
@@ -254,17 +259,35 @@ def select_due_source_ids(
         state = states.get(row.id)
         if state is None or state.status in {SyncStatus.RUNNING, SyncStatus.NA}:
             continue
-        if state.last_success_at:
-            elapsed = _elapsed(state.last_success_at, moment)
+        anchor = _later_stamp(state.last_success_at, state.last_error_at)
+        if anchor is not None:
+            elapsed = _elapsed(anchor, moment)
             if elapsed is not None and elapsed < row.poll_seconds:
                 continue
         chosen.append(row.id)
     return chosen
 
 
-def _elapsed(stamp: str, now: datetime) -> float | None:
+def _later_stamp(first: str | None, second: str | None) -> str | None:
+    """Return the later parseable stamp, or the sole parseable one."""
+    first_ok = first if first and _parse_stamp(first) is not None else None
+    second_ok = second if second and _parse_stamp(second) is not None else None
+    if first_ok is None:
+        return second_ok
+    if second_ok is None:
+        return first_ok
+    return first_ok if first_ok >= second_ok else second_ok
+
+
+def _parse_stamp(stamp: str) -> datetime | None:
     try:
-        last = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+        return datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
     except ValueError:
+        return None
+
+
+def _elapsed(stamp: str, now: datetime) -> float | None:
+    last = _parse_stamp(stamp)
+    if last is None:
         return None
     return (now - last).total_seconds()

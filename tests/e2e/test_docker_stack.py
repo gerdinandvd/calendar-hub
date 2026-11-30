@@ -889,3 +889,146 @@ def test_caldav_survives_hub_and_radicale_restarts(stack: dict[str, str]) -> Non
     _restored_etag, restored = _get_event(event, owner)
     assert b"UID:restart-1" in restored
     assert b"SUMMARY:Restart title" in restored
+
+
+def _create_pat(owner: str, name: str = "E2E MCP") -> str:
+    status, headers, raw = _exchange(
+        "POST",
+        "/tokens",
+        {
+            "Authorization": owner,
+            "HX-Request": "true",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+        urlencode({"name": name, "scope": "calendars:read"}).encode(),
+    )
+    assert status == 200, raw[:300]
+    assert headers.get("cache-control") == "no-store"
+    match = re.search(rb"ch_[A-Za-z0-9_-]+", raw)
+    assert match is not None, raw[:300]
+    return match.group(0).decode("ascii")
+
+
+def _mcp_tool(pat: str, name: str, arguments: dict) -> dict:
+    status, _headers, raw = _exchange(
+        "POST",
+        "/mcp/",
+        {
+            "Authorization": f"Bearer {pat}",
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        },
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }
+        ).encode(),
+    )
+    assert status == 200, raw[:400]
+    text = raw.decode("utf-8", errors="replace")
+    if "text/event-stream" in (_headers.get("content-type") or "") or text.startswith(
+        "event:"
+    ):
+        payload = None
+        for line in text.splitlines():
+            if line.startswith("data: "):
+                payload = json.loads(line[6:])
+                break
+        assert payload is not None, text[:400]
+    else:
+        payload = json.loads(text)
+    # MCP tool results are nested under result.content or structured result.
+    if "result" in payload:
+        result = payload["result"]
+        if isinstance(result, dict) and "structuredContent" in result:
+            return result["structuredContent"]
+        if isinstance(result, dict) and "content" in result:
+            for block in result["content"]:
+                if block.get("type") == "text":
+                    try:
+                        return json.loads(block["text"])
+                    except json.JSONDecodeError:
+                        continue
+        return result if isinstance(result, dict) else {"raw": result}
+    return payload
+
+
+@pytest.mark.integration
+def test_mcp_list_search_report_window_against_radicale(stack: dict[str, str]) -> None:
+    """E2E: MCP list/search via real Radicale REPORT must keep boundary events."""
+    owner = _basic(stack["HUB_USER"], stack["HUB_PASSWORD"])
+    user = quote(stack["HUB_USER"])
+    source_id = _create_private(owner, "MCP Report")
+    collection = f"/radicale/{user}/{source_id}/"
+    pat = _create_pat(owner)
+
+    events = {
+        "tzid-meeting.ics": (
+            b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+            b"BEGIN:VEVENT\r\nUID:tzid-meeting\r\nDTSTAMP:20320601T000000Z\r\n"
+            b"DTSTART;TZID=Europe/Amsterdam:20320603T090000\r\n"
+            b"DTEND;TZID=Europe/Amsterdam:20320603T100000\r\n"
+            b"SUMMARY:Amsterdam standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        ),
+        "allday-holiday.ics": (
+            b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+            b"BEGIN:VEVENT\r\nUID:allday-holiday\r\nDTSTAMP:20320601T000000Z\r\n"
+            b"DTSTART;VALUE=DATE:20320602\r\nDTEND;VALUE=DATE:20320603\r\n"
+            b"SUMMARY:Midweek holiday\r\n"
+            b"RRULE:FREQ=DAILY;UNTIL=20320602\r\n"
+            b"END:VEVENT\r\nEND:VCALENDAR\r\n"
+        ),
+        "recurring-series.ics": (
+            b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+            b"BEGIN:VEVENT\r\nUID:recurring-series\r\nDTSTAMP:20320501T000000Z\r\n"
+            b"DTSTART:20320528T230000Z\r\nDTEND:20320529T010000Z\r\n"
+            b"SUMMARY:Overnight series\r\nRRULE:FREQ=DAILY;COUNT=8\r\n"
+            b"END:VEVENT\r\nEND:VCALENDAR\r\n"
+        ),
+        "far-future.ics": (
+            b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+            b"BEGIN:VEVENT\r\nUID:far-future\r\nDTSTAMP:20320601T000000Z\r\n"
+            b"DTSTART:20320901T090000Z\r\nDTEND:20320901T100000Z\r\n"
+            b"SUMMARY:September only\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        ),
+    }
+    for name, body in events.items():
+        status, _, raw = _https(
+            "PUT",
+            f"{collection}{name}",
+            {"Authorization": owner, "Content-Type": "text/calendar"},
+            body,
+        )
+        assert status in {201, 204}, (name, status, raw[:200])
+
+    listed = _mcp_tool(
+        pat,
+        "list_events",
+        {
+            "calendars": [source_id],
+            "window_from": "2032-06-01T00:00:00",
+            "window_to": "2032-06-04T00:00:00",
+        },
+    )
+    summaries = {item.get("summary") for item in listed.get("events", [])}
+    assert "Amsterdam standup" in summaries, listed
+    assert "Midweek holiday" in summaries, listed
+    # Recurring overnight that starts before the window but overlaps 1 Jun must appear.
+    assert "Overnight series" in summaries, listed
+    assert "September only" not in summaries, listed
+
+    searched = _mcp_tool(
+        pat,
+        "search_events",
+        {
+            "q": "Amsterdam",
+            "calendars": [source_id],
+            "window_from": "2032-06-01T00:00:00",
+            "window_to": "2032-06-04T00:00:00",
+        },
+    )
+    search_summaries = {item.get("summary") for item in searched.get("events", [])}
+    assert search_summaries == {"Amsterdam standup"}, searched

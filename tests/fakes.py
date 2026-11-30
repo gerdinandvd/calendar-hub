@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import threading
-from datetime import datetime
+from datetime import UTC, datetime
 
-from app.domain.errors import CalendarStoreError
+from app.domain.errors import CalendarParseError, CalendarStoreError
+from app.domain.expand import expand_object
+from app.domain.ical import parse_vcalendar
 
 
 class FakeRadicale:
@@ -75,10 +77,40 @@ class FakeRadicale:
         end: datetime | None = None,
     ) -> list[tuple[str, bytes]]:
         self.calls.append(("query", path, start, end))
-        return [(href, self.events[href]) for href in self.list_event_hrefs(path)]
+        rows = [(href, self.events[href]) for href in self.list_event_hrefs(path)]
+        if start is None and end is None:
+            return rows
+        win_start = start or datetime.min.replace(tzinfo=UTC)
+        win_end = end or datetime.max.replace(tzinfo=UTC)
+        if win_start.tzinfo is None:
+            win_start = win_start.replace(tzinfo=UTC)
+        if win_end.tzinfo is None:
+            win_end = win_end.replace(tzinfo=UTC)
+        return [
+            (href, body)
+            for href, body in rows
+            if _overlaps_query_window(body, win_start, win_end)
+        ]
 
     def reachable(self) -> bool:
         return True
 
     def close(self) -> None:
         self.calls.append(("close",))
+
+
+def _overlaps_query_window(
+    body: bytes, window_start: datetime, window_end: datetime
+) -> bool:
+    """Return True when any expanded occurrence overlaps the REPORT window."""
+    try:
+        objects = parse_vcalendar(body.decode("utf-8"), "UTC")
+    except (UnicodeDecodeError, CalendarParseError):
+        return False
+    for obj in objects:
+        try:
+            if expand_object(obj, window_start, window_end):
+                return True
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return False

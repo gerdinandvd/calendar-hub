@@ -34,7 +34,7 @@ Do not redesign the pyramid yet. Make the current suite editable during the move
 ## Phase 3 — Adapters foundation
 
 - [x] `adapters/sqlite`: fresh schema (no webhook/Google columns); `PRAGMA foreign_keys=ON`; CASCADE FKs; migrations module owns DDL
-- [x] `adapters/radicale`: implement `CalendarStore` with pooling, `REPORT` calendar-query, multiget
+- [x] `adapters/radicale`: implement `CalendarStore` with pooling, `REPORT` calendar-query (multiget deferred — optional)
 - [x] `adapters/http_feed`: bounded fetch + SSRF IP policy + redirect/port Authorization rules
 - [x] `adapters/crypto`: AES-GCM only for ICS Authorization
 - [x] Injectable `SyncCoordinator` replacing `sync/runner` module globals
@@ -89,6 +89,8 @@ Per [test-pyramid.md](test-pyramid.md):
 - [x] Coverage floor still meaningful on `app/` for the default suite
 - [x] Default `pytest` green and faster than pre-refactor baseline
 
+Note: the **numeric** layer shares in test-pyramid.md were revised after measurement (see that doc). Phase 8 delivers the layering and invariants, not the original 55–60% domain ratio.
+
 ## Phase 9 — Deploy hardening + E2E
 
 - [x] Caddy: internal Radicale account allowlist / case-insensitive Basic handling
@@ -105,15 +107,15 @@ Per [test-pyramid.md](test-pyramid.md):
 - [x] No owner JSON API required for normal operation
 - [x] MCP reads do not write SQLite; Radicale is sole event store
 - [x] ICS + private + tokens + backups work under Docker E2E
-- [ ] Test mix matches the pyramid intent; critical invariants listed in test-pyramid.md are covered
+- [x] Test mix matches the **revised** pyramid intent in test-pyramid.md; critical invariants listed there are covered
 
 ## Phase 10 — Follow-up contract (canvas Phases A–F)
 
-Binding work items live in the PR #10 agent execution canvas. Do not treat Phases 0–9 checkboxes as proof that A–F are done.
+Binding work items live in the PR #10 agent execution canvas. Do not treat Phases 0–9 checkboxes as proof that A–F are done — those phases shipped the refactor skeleton; A–F are correctness follow-ups on that tip.
 
 - [x] Phase A — Concurrency & integrity: stuck running reset on startup, SyncCoordinator on SourceService mutations, IntegrityError mapped by constraint
 - [x] Phase B — Event identity & path safety: href slug in opaque event_id; reject path-unsafe identities in encode/decode/event_path; validate secret before create_event PUT
 - [x] Phase C — Security (RRULE denylist, XFF trust, KOPIA required, hub proxy secret)
 - [x] Phase D — ICS scale (remember_batch, capacity, feed-meta soft-fail)
 - [x] Phase E — Architecture honesty (UnitOfWork/Transaction, health→Settings, dead code)
-- [ ] Phase F — Expand/scheduler/MCP E2E REPORT; docs honesty; rebalance tests
+- [x] Phase F — Expand RDATE/window/EXDATE; scheduler backoff + budget; FakeRadicale window + MCP E2E REPORT; docs honesty

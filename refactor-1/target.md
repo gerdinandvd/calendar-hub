@@ -81,7 +81,7 @@ app/
   application/     # Use-cases depending on domain + ports + config
   adapters/
     sqlite/        # ORM, UnitOfWork, repos, fresh schema
-    radicale/      # CalendarStore (REPORT, multiget, pooling)
+    radicale/      # CalendarStore (REPORT calendar-query, pooling; multiget optional/deferred)
     http_feed/     # Bounded ICS FeedFetcher + SSRF policy
     sync/          # Injectable SyncCoordinator + background Scheduler
     crypto/        # AES-GCM for outbound ICS Authorization only
@@ -117,7 +117,7 @@ Cross-cutting that stays thin and injectable: logging/audit, mutation guard (ASG
 
 | Port | Responsibility |
 | --- | --- |
-| `CalendarStore` | Collection CRUD/properties; get/put/delete event; `list`/`count`; CalDAV `REPORT` calendar-query (time-range) and multiget; connection pooling |
+| `CalendarStore` | Collection CRUD/properties; get/put/delete event; `list`/`count`; CalDAV `REPORT` calendar-query (time-range); connection pooling. **Multiget** is optional/deferred — not required while REPORT returns `calendar-data`. |
 | `SourceRepository` / `MappingRepository` / `SyncStateRepository` / `TokenRepository` / `SecretStore` | Persistence; batch loads; no N+1 session-per-event |
 | `FeedFetcher` | Bounded HTTP GET for ICS (size, timeout, redirects, SSRF IP policy) |
 | `SyncCoordinator` | Per-source lock, inflight, stop; used by ICS sync **and** MCP writes that touch a calendar |
@@ -138,7 +138,7 @@ HTTP/HX status mapping and i18n strings live only in UI (and MCP error shaping i
 - **No** hijacking of ICS `EventMapping` for agent IDs.
 - **No** SQLite inserts on `GET` / list / search.
 - **No** `event_index` projection table (chosen for lower RAM and simpler dual-write story; Radicale remains sole event store).
-- Queries use CalDAV `REPORT` with time-range (and multiget where useful), not N sequential `GET`s of every `.ics`.
+- Queries use CalDAV `REPORT` with time-range (returning `calendar-data`), not N sequential `GET`s of every `.ics`. Multiget remains an optional optimisation, not a shipped requirement.
 - MCP writes on a source acquire the same `SyncCoordinator` slot as ICS sync.
 - Writable kinds for MCP: `private` only (ICS collections stay read-only for agents and for CalDAV owner write ACL).
 

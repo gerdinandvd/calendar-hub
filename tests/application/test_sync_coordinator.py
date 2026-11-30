@@ -187,3 +187,30 @@ def test_scheduler_tick_pause_and_shutdown(db_engine) -> None:
     asyncio.run(_run_lifecycle())
     assert coordinator.is_stopping() is True
     assert Scheduler().tick() == []
+
+
+def test_scheduler_survives_tick_exception(db_engine) -> None:
+    _seed(db_engine)
+    uow = SqliteUnitOfWork(db_engine)
+    coordinator = InProcessSyncCoordinator(uow=uow, clock=SystemClock())
+    hits = {"n": 0}
+
+    class _FlakyDriver:
+        def tick(self, now=None) -> list[str]:
+            hits["n"] += 1
+            if hits["n"] == 1:
+                raise RuntimeError("db blip")
+            return ["src-1"]
+
+    scheduler = Scheduler(driver=_FlakyDriver(), coordinator=coordinator, interval=0.05)
+
+    async def _run_until_second_tick() -> None:
+        scheduler.start()
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while hits["n"] < 2 and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.05)
+        scheduler.pause()
+        await scheduler.shutdown()
+
+    asyncio.run(_run_until_second_tick())
+    assert hits["n"] >= 2

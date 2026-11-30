@@ -300,6 +300,46 @@ def test_select_due_source_ids_respects_kind_status_interval_and_clock() -> None
     assert at_boundary == ["ics-ok", "ics-never", "ics-bad-stamp"]
 
 
+def test_select_due_source_ids_backs_off_from_last_error() -> None:
+    now = datetime(2026, 10, 8, 12, 0, tzinfo=UTC)
+    sources = [
+        _ics_source("ics-fail", poll_seconds=3600),
+        _ics_source("ics-fail-then-ok", poll_seconds=3600),
+        _ics_source("ics-error-only", poll_seconds=60),
+    ]
+    states = {
+        "ics-fail": SyncStateRecord(
+            source_id="ics-fail",
+            status=SyncStatus.ERROR,
+            last_success_at=(now - timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            last_error_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        ),
+        "ics-fail-then-ok": SyncStateRecord(
+            source_id="ics-fail-then-ok",
+            status=SyncStatus.OK,
+            last_success_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            last_error_at=(now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        ),
+        "ics-error-only": SyncStateRecord(
+            source_id="ics-error-only",
+            status=SyncStatus.ERROR,
+            last_error_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        ),
+    }
+
+    # Failed feed must wait a full poll_seconds from last_error, not retry every tick.
+    soon = select_due_source_ids(sources, states, now + timedelta(seconds=59))
+    assert soon == []
+
+    after_error_poll = select_due_source_ids(
+        sources, states, now + timedelta(seconds=60)
+    )
+    assert after_error_poll == ["ics-error-only"]
+
+    after_hour = select_due_source_ids(sources, states, now + timedelta(seconds=3600))
+    assert after_hour == ["ics-fail", "ics-fail-then-ok", "ics-error-only"]
+
+
 def test_event_path_quotes_safe_uid_as_collection_child() -> None:
     assert event_path("/owner/ics-1", "abc-123") == "/owner/ics-1/abc-123.ics"
     assert event_path("/owner/ics-1/", "a b@c") == "/owner/ics-1/a%20b%40c.ics"

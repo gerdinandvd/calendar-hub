@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime
 from typing import Protocol
 
@@ -10,6 +11,8 @@ from app.adapters.sync.coordinator import SHUTDOWN_SECONDS
 from app.ports.sync import SyncCoordinator
 
 TICK_SECONDS = 10
+
+logger = logging.getLogger(__name__)
 
 
 class _SyncDriver(Protocol):
@@ -55,4 +58,8 @@ class Scheduler:
             try:
                 await asyncio.wait_for(self._loop_stop.wait(), timeout=self.interval)
             except TimeoutError:
-                self.tick()
+                try:
+                    self.tick()
+                except Exception:
+                    # A transient DB/driver blip must not kill the poll loop.
+                    logger.exception("scheduler_tick_failed")
