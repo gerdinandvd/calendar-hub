@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import secrets
 import uuid
-from contextlib import AbstractContextManager
-from dataclasses import dataclass
-from typing import Protocol
+from dataclasses import dataclass, replace
 
 from app.domain.agent import (
     hash_token,
@@ -15,19 +13,11 @@ from app.domain.agent import (
 )
 from app.domain.errors import NotFoundError
 from app.domain.types import AgentTokenRecord
-from app.ports.repositories import TokenRepository
+from app.ports.repositories import UnitOfWork
 from app.ports.system import AuditLogger, Clock
 
 _TOKEN_BYTES = 32
 _PREFIX_LEN = 8
-
-
-class _TokenTransaction(Protocol):
-    tokens: TokenRepository
-
-
-class _TokenUnitOfWork(Protocol):
-    def begin(self) -> AbstractContextManager[_TokenTransaction]: ...
 
 
 @dataclass(frozen=True)
@@ -52,7 +42,7 @@ class TokenService:
     def __init__(
         self,
         *,
-        uow: _TokenUnitOfWork,
+        uow: UnitOfWork,
         clock: Clock,
         audit: AuditLogger,
     ) -> None:
@@ -101,15 +91,7 @@ class TokenService:
             if row is None:
                 raise NotFoundError("Not found.")
             if row.revoked_at is None:
-                updated = AgentTokenRecord(
-                    id=row.id,
-                    name=row.name,
-                    token_hash=row.token_hash,
-                    token_prefix=row.token_prefix,
-                    scopes=row.scopes,
-                    created_at=row.created_at,
-                    revoked_at=self._clock.utc_stamp(),
-                )
+                updated = replace(row, revoked_at=self._clock.utc_stamp())
                 tx.tokens.save(updated)
                 row = updated
         self._audit.log_mutation(

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from app.health import KOPIA_ERROR, LITESTREAM_ERROR, RADICALE_ERROR
+from app.i18n import EN
 from app.main import create_app
 
 
@@ -46,9 +46,9 @@ def test_health_api_and_panel_fresh_and_stale_smoke(
         panel = client.get("/health/panel")
         assert page.status_code == 200
         assert panel.status_code == 200
-        assert RADICALE_ERROR in page.text
-        assert LITESTREAM_ERROR in panel.text
-        assert KOPIA_ERROR in panel.text
+        assert EN["sentence.radicale"] in page.text
+        assert EN["sentence.litestream"] in panel.text
+        assert EN["sentence.backup"] in panel.text
         assert old_kopia in page.text
         assert "Traceback" not in page.text
 
@@ -60,5 +60,5 @@ def test_health_api_and_panel_fresh_and_stale_smoke(
         assert current.status_code == 200
         assert fresh_kopia in current.text
         assert fresh_beat in current.text
-        assert KOPIA_ERROR not in current.text
-        assert LITESTREAM_ERROR not in current.text
+        assert EN["sentence.backup"] not in current.text
+        assert EN["sentence.litestream"] not in current.text

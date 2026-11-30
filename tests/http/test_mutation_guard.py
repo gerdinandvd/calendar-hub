@@ -12,36 +12,6 @@ def _client(tmp_path: Path, monkeypatch) -> TestClient:
     return TestClient(create_app())
 
 
-def test_json_mutation_without_content_type_does_not_run(
-    tmp_path: Path, monkeypatch
-) -> None:
-    hit = {"value": False}
-    with _client(tmp_path, monkeypatch) as client:
-
-        @client.app.post("/api/guard-probe")
-        def create_source() -> dict[str, bool]:
-            hit["value"] = True
-            return {"ok": True}
-
-        rejected = client.post("/api/guard-probe", content=b"name=x")
-        assert rejected.status_code == 415
-        assert rejected.json() == {
-            "error": "unsupported_media_type",
-            "detail": "Content-Type must be application/json.",
-        }
-        assert "Traceback" not in rejected.text
-        assert hit["value"] is False
-        assert "access-control-allow-origin" not in rejected.headers
-
-        accepted = client.post(
-            "/api/guard-probe",
-            content=b"{}",
-            headers={"Content-Type": "application/json; charset=utf-8"},
-        )
-        assert accepted.status_code == 200
-        assert hit["value"] is True
-
-
 def test_html_mutation_without_hx_request_does_not_run(
     tmp_path: Path, monkeypatch
 ) -> None:

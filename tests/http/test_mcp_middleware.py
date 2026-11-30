@@ -6,7 +6,6 @@ import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
 
 from sqlalchemy.orm import Session
 from tests.fakes import FakeRadicale
@@ -82,9 +81,9 @@ def _harness(tmp_path: Path) -> tuple[object, TokenService, AgentService]:
     clock = _FakeClock()
     audit = _RecordingAudit()
     agent = AgentService(
-        uow=cast(Any, uow),
+        uow=uow,
         calendar_store=FakeRadicale(),
-        coordinator=InProcessSyncCoordinator(engine=engine, clock=clock, audit=audit),
+        coordinator=InProcessSyncCoordinator(uow=uow, clock=clock, audit=audit),
         clock=clock,
         audit=audit,
         settings=_settings(db_path),
@@ -92,7 +91,7 @@ def _harness(tmp_path: Path) -> tuple[object, TokenService, AgentService]:
         failed_auth_rates=InMemoryRateLimiter(limit=3, window=60.0),
         confirm_store=InMemoryConfirmStore(ttl=120.0, clock=clock),
     )
-    tokens = TokenService(uow=cast(Any, uow), clock=clock, audit=audit)
+    tokens = TokenService(uow=uow, clock=clock, audit=audit)
     return engine, tokens, agent
 
 

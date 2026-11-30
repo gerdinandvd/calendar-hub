@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from app.domain import expand as expand_mod
+import app.domain.expand as expand_mod
 from app.domain.expand import expand_object
 from app.domain.types import CalendarEvent, CalendarObject, Mark
 

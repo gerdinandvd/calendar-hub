@@ -3,30 +3,30 @@
 from __future__ import annotations
 
 import uuid
-from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
-from typing import Protocol
 
-from app.application.ics_lifecycle import IcsLifecycleMixin
+from app.application.ics_sources import (
+    IcsSourceDeps,
+    create_ics_source,
+    update_ics_source,
+)
 from app.application.source_create import (
     assert_create_slot,
     create_collection,
     ensure_create_slot,
+    rename_collection,
+    with_create_rollback,
+    with_rename_rollback,
 )
 from app.config import Settings
 from app.domain.errors import (
     CalendarStoreError,
-    CapacityError,
     ConfigurationError,
-    ConflictError,
     NotFoundError,
-    SecretKeyError,
     ValidationError,
 )
 from app.domain.sources import (
     KIND_STYLES,
-    STATUS_LABELS,
-    KindStyle,
     collection_url,
     private_collection_path,
     require_owner_and_host,
@@ -35,34 +35,15 @@ from app.domain.sources import (
 )
 from app.domain.types import SourceKind, SourceRecord, SyncStateRecord, SyncStatus
 from app.ports.calendar_store import CalendarStore
-from app.ports.repositories import (
-    MappingRepository,
-    SecretStore,
-    SourceRepository,
-    SyncStateRepository,
-    TokenRepository,
-)
+from app.ports.repositories import UnitOfWork
 from app.ports.sync import SyncCoordinator
 from app.ports.system import AuditLogger, Cipher, Clock
-
-
-class _Transaction(Protocol):
-    sources: SourceRepository
-    mappings: MappingRepository
-    sync_states: SyncStateRepository
-    tokens: TokenRepository
-    secrets: SecretStore
-
-
-class _UnitOfWorkGateway(Protocol):
-    def begin(self) -> AbstractContextManager[_Transaction]: ...
 
 
 @dataclass(frozen=True)
 class SourceView:  # pylint: disable=too-many-instance-attributes
     id: str
     kind: str
-    kind_label: str
     name: str
     color: str
     color_name: str
@@ -71,7 +52,6 @@ class SourceView:  # pylint: disable=too-many-instance-attributes
     enabled: int
     timezone: str
     status: str
-    status_label: str
     created_at: str
     updated_at: str
     poll_seconds: int | None = None
@@ -95,12 +75,12 @@ class CalDavInfoView:
     collections: tuple[CalDavCollectionView, ...]
 
 
-class SourceService(IcsLifecycleMixin):
+class SourceService:
     """Owner-facing source lifecycle for the Admin UI."""
 
     def __init__(
         self,
-        uow: _UnitOfWorkGateway,
+        uow: UnitOfWork,
         calendar_store: CalendarStore,
         clock: Clock,
         audit: AuditLogger,
@@ -144,21 +124,43 @@ class SourceService(IcsLifecycleMixin):
             updated_at=stamp,
         )
         state = SyncStateRecord(source_id=source_id, status=SyncStatus.NA)
-        try:
+
+        def persist() -> None:
             with self._uow.begin() as tx:
                 ensure_create_slot(tx, cleaned)
                 tx.sources.add(record)
                 tx.sync_states.add(state)
-        except (CapacityError, ConflictError):
-            self._drop_collection(path)
-            raise
-        except Exception:
-            self._drop_collection(path)
-            raise
+
+        with_create_rollback(path, self._drop_collection, persist)
         self._audit.log_mutation(
             actor=actor, source_id=source_id, message="created source"
         )
         return self._view(record, state, host)
+
+    def create_ics(
+        self,
+        *,
+        name: str,
+        ics_url: str | None,
+        timezone_name: str | None = None,
+        enabled: bool = True,
+        ics_allow_http: bool | None = None,
+        poll_seconds: int | None = None,
+        ics_authorization_header: str | None = None,
+        actor: str = "owner",
+    ) -> SourceView:
+        record, state, host, auth_set = create_ics_source(
+            self._ics_deps(),
+            name=name,
+            ics_url=ics_url,
+            timezone_name=timezone_name,
+            enabled=enabled,
+            ics_allow_http=ics_allow_http,
+            poll_seconds=poll_seconds,
+            ics_authorization_header=ics_authorization_header,
+            actor=actor,
+        )
+        return self._view(record, state, host, authorization_set=auth_set)
 
     def update_private(
         self,
@@ -181,63 +183,45 @@ class SourceService(IcsLifecycleMixin):
                         "Those fields are only for a private source.",
                         code="not_private",
                     )
-                current_name = current.name
-                current_zone = current.timezone
-                current_enabled = current.enabled
-                current_path = current.collection_path
-                current_color = current.color
-                current_created = current.created_at
-            new_name = current_name if name is None else name.strip()
-            new_zone = current_zone if timezone_name is None else timezone_name.strip()
-            new_enabled = current_enabled if enabled is None else enabled
-            renamed = new_name != current_name
+            new_name = current.name if name is None else name.strip()
+            new_zone = (
+                current.timezone if timezone_name is None else timezone_name.strip()
+            )
+            new_enabled = current.enabled if enabled is None else enabled
+            renamed = new_name != current.name
             if renamed:
-                with self._uow.begin() as tx:
-                    other = tx.sources.get_by_name(new_name)
-                    if other is not None and other.id != source_id:
-                        raise ConflictError(
-                            "That name is already in use.",
-                            field="name",
-                            code="name_in_use",
-                        )
-                try:
-                    self._store.update_properties(current_path, new_name, current_color)
-                except CalendarStoreError as exc:
-                    raise CalendarStoreError(
-                        "The calendar could not be saved.",
-                        operation="update",
-                    ) from exc
+                rename_collection(
+                    uow=self._uow,
+                    store=self._store,
+                    source_id=source_id,
+                    path=current.collection_path,
+                    color=current.color,
+                    new_name=new_name,
+                )
             stamp = self._clock.utc_stamp()
-            updated = SourceRecord(
-                id=source_id,
-                kind=SourceKind.PRIVATE,
+            updated = replace(
+                current,
                 name=new_name,
-                color=current_color,
-                collection_path=current_path,
                 enabled=new_enabled,
                 timezone=new_zone,
-                created_at=current_created,
                 updated_at=stamp,
             )
-            try:
+
+            def persist() -> SyncStateRecord | None:
                 with self._uow.begin() as tx:
                     row = tx.sources.get(source_id)
                     if row is None:
                         raise NotFoundError("Not found.")
                     tx.sources.save(updated)
-                    state = tx.sync_states.get(source_id)
-            except NotFoundError:
-                if renamed:
-                    self._restore_name(current_path, current_name, current_color)
-                raise
-            except ConflictError:
-                if renamed:
-                    self._restore_name(current_path, current_name, current_color)
-                raise
-            except Exception:
-                if renamed:
-                    self._restore_name(current_path, current_name, current_color)
-                raise
+                    return tx.sync_states.get(source_id)
+
+            state = with_rename_rollback(
+                renamed=renamed,
+                restore=lambda: self._restore_name(
+                    current.collection_path, current.name, current.color
+                ),
+                work=persist,
+            )
             self._audit.log_mutation(
                 actor=actor, source_id=source_id, message="updated source"
             )
@@ -246,6 +230,35 @@ class SourceService(IcsLifecycleMixin):
                 state or SyncStateRecord(source_id=source_id, status=SyncStatus.NA),
                 host,
             )
+
+    def update_ics(
+        self,
+        source_id: str,
+        *,
+        name: str | None = None,
+        timezone_name: str | None = None,
+        enabled: bool | None = None,
+        ics_url: str | None = None,
+        ics_allow_http: bool | None = None,
+        poll_seconds: int | None = None,
+        ics_authorization_header: str | None = None,
+        clear_ics_authorization: bool = False,
+        actor: str = "owner",
+    ) -> SourceView:
+        record, state, host, auth_set = update_ics_source(
+            self._ics_deps(),
+            source_id,
+            name=name,
+            timezone_name=timezone_name,
+            enabled=enabled,
+            ics_url=ics_url,
+            ics_allow_http=ics_allow_http,
+            poll_seconds=poll_seconds,
+            ics_authorization_header=ics_authorization_header,
+            clear_ics_authorization=clear_ics_authorization,
+            actor=actor,
+        )
+        return self._view(record, state, host, authorization_set=auth_set)
 
     def set_enabled(
         self,
@@ -384,12 +397,18 @@ class SourceService(IcsLifecycleMixin):
 
         self._store = calendar_store
 
-    def _encrypt_header(self, header: str | None) -> str | None:
-        if not header:
-            return None
-        if self._cipher is None:
-            raise SecretKeyError("The secret key is not configured.")
-        return self._cipher.encrypt(header)
+    def _ics_deps(self) -> IcsSourceDeps:
+        return IcsSourceDeps(
+            uow=self._uow,
+            store=self._store,
+            clock=self._clock,
+            audit=self._audit,
+            settings=self._settings,
+            coordinator=self._coordinator,
+            cipher=self._cipher,
+            drop_collection=self._drop_collection,
+            restore_name=self._restore_name,
+        )
 
     def _view(
         self,
@@ -399,10 +418,8 @@ class SourceService(IcsLifecycleMixin):
         *,
         authorization_set: bool = False,
     ) -> SourceView:
-        style = KIND_STYLES.get(
-            record.kind.value,
-            KindStyle(record.color, record.color, record.kind.value),
-        )
+        style = KIND_STYLES.get(record.kind.value)
+        color_name = style.color_name if style is not None else record.color
         status = (
             SyncStatus.NA.value
             if record.kind is SourceKind.PRIVATE
@@ -411,16 +428,14 @@ class SourceService(IcsLifecycleMixin):
         view = SourceView(
             id=record.id,
             kind=record.kind.value,
-            kind_label=style.label,
             name=record.name,
             color=record.color,
-            color_name=style.color_name,
+            color_name=color_name,
             collection_path=record.collection_path,
             collection_url=collection_url(host, record.collection_path),
             enabled=1 if record.enabled else 0,
             timezone=record.timezone,
             status=status,
-            status_label=STATUS_LABELS.get(status, status),
             created_at=record.created_at,
             updated_at=record.updated_at,
         )

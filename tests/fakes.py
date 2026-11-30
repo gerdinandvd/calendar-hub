@@ -77,10 +77,6 @@ class FakeRadicale:
         self.calls.append(("query", path, start, end))
         return [(href, self.events[href]) for href in self.list_event_hrefs(path)]
 
-    def multiget_events(self, path: str, hrefs: list[str]) -> list[tuple[str, bytes]]:
-        self.calls.append(("multiget", path, tuple(hrefs)))
-        return [(href, self.events[href]) for href in hrefs if href in self.events]
-
     def reachable(self) -> bool:
         return True
 

@@ -44,7 +44,6 @@ _STATUS = {
     403: ("forbidden", "Cross-origin requests are not allowed."),
     404: ("not_found", "Not found."),
     405: ("method_not_allowed", "This method is not allowed."),
-    415: ("unsupported_media_type", "Content-Type must be application/json."),
     422: ("invalid_request", "The input is invalid."),
     500: ("internal_error", "Something went wrong."),
 }
@@ -70,11 +69,6 @@ def _is_mcp(path: str) -> bool:
 
 def _is_health(path: str) -> bool:
     return path == "/api/health"
-
-
-def _json_content_type(value: str) -> bool:
-    media = value.split(";", 1)[0].strip().lower()
-    return media == "application/json"
 
 
 def _header_map(scope: Scope) -> dict[str, str]:
@@ -260,8 +254,7 @@ def _reject_mutation(
     ):
         return _forbidden(path)
     if _is_api(path):
-        if not _json_content_type(headers.get("content-type", "")):
-            return json_error(415, "unsupported_media_type", _STATUS[415][1])
+        # /api/* is health-only; mutations use UI HTMX routes.
         return None
     if not headers.get("hx-request", "").strip():
         return PlainTextResponse(_hx_detail(), status_code=400)

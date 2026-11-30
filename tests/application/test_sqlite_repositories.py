@@ -69,7 +69,18 @@ def test_source_delete_cascades_children(db_engine) -> None:
         tx.sources.add(_source("src-1"))
         tx.sync_states.add(SyncStateRecord(source_id="src-1", status=SyncStatus.IDLE))
         tx.secrets.set_ics_authorization("src-1", "cipher-text")
-        tx.mappings.remember("src-1", "ext-1", "uid-1", "v1", "2026-01-01T00:00:00Z")
+        tx.mappings.remember_batch(
+            [
+                EventMappingRecord(
+                    id="map-1",
+                    source_id="src-1",
+                    external_id="ext-1",
+                    ical_uid="uid-1",
+                    external_version="v1",
+                    last_synced_at="2026-01-01T00:00:00Z",
+                )
+            ]
+        )
     with uow.begin() as tx:
         tx.sources.delete("src-1")
     with db_engine.connect() as connection:
@@ -107,14 +118,31 @@ def test_mapping_remember_and_batch_are_idempotent(db_engine) -> None:
     uow = SqliteUnitOfWork(db_engine)
     with uow.begin() as tx:
         tx.sources.add(_source("src-2"))
-        mid = tx.mappings.remember(
-            "src-2", "ext-1", "uid-1", "v1", "2026-01-01T00:00:00Z"
+        tx.mappings.remember_batch(
+            [
+                EventMappingRecord(
+                    id="map-1",
+                    source_id="src-2",
+                    external_id="ext-1",
+                    ical_uid="uid-1",
+                    external_version="v1",
+                    last_synced_at="2026-01-01T00:00:00Z",
+                )
+            ]
         )
-        tx.mappings.remember_delete(mid, "2026-01-02T00:00:00Z")
-        same_id = tx.mappings.remember(
-            "src-2", "ext-1", "uid-1", "v2", "2026-01-03T00:00:00Z"
+        tx.mappings.remember_delete_batch(["map-1"], "2026-01-02T00:00:00Z")
+        tx.mappings.remember_batch(
+            [
+                EventMappingRecord(
+                    id="map-1",
+                    source_id="src-2",
+                    external_id="ext-1",
+                    ical_uid="uid-1",
+                    external_version="v2",
+                    last_synced_at="2026-01-03T00:00:00Z",
+                )
+            ]
         )
-        assert same_id == mid
 
     with uow.begin() as tx:
         rows = tx.mappings.list_for_source("src-2")
@@ -125,7 +153,7 @@ def test_mapping_remember_and_batch_are_idempotent(db_engine) -> None:
         tx.mappings.remember_batch(
             [
                 EventMappingRecord(
-                    id=mid,
+                    id="map-1",
                     source_id="src-2",
                     external_id="ext-1",
                     ical_uid="uid-1",
@@ -144,13 +172,19 @@ def test_mapping_remember_and_batch_are_idempotent(db_engine) -> None:
         )
 
     with uow.begin() as tx:
-        assert len(tx.mappings.list_live("src-2")) == 2
-        row1 = tx.mappings.get_by_external("src-2", "ext-1")
-        assert row1 is not None and row1.external_version == "v3"
+        live = [
+            row
+            for row in tx.mappings.list_for_source("src-2")
+            if row.deleted_at is None
+        ]
+        assert len(live) == 2
+        row1 = next(row for row in live if row.external_id == "ext-1")
+        assert row1.external_version == "v3"
         tx.mappings.remember_delete_batch(["map-2"], "2026-01-05T00:00:00Z")
-        assert len(tx.mappings.list_live("src-2")) == 1
-        deleted = tx.mappings.get_by_external("src-2", "ext-2")
-        assert deleted is not None and deleted.deleted_at == "2026-01-05T00:00:00Z"
+        rows = tx.mappings.list_for_source("src-2")
+        assert len([row for row in rows if row.deleted_at is None]) == 1
+        deleted = next(row for row in rows if row.external_id == "ext-2")
+        assert deleted.deleted_at == "2026-01-05T00:00:00Z"
 
 
 def test_remember_batch_scopes_select_and_duplicate_keys_are_idempotent(
@@ -161,14 +195,19 @@ def test_remember_batch_scopes_select_and_duplicate_keys_are_idempotent(
     uow = SqliteUnitOfWork(db_engine)
     with uow.begin() as tx:
         tx.sources.add(_source("src-batch"))
-        for index in range(200):
-            tx.mappings.remember(
-                "src-batch",
-                f"seed-{index}",
-                f"uid-{index}",
-                "v1",
-                "2026-01-01T00:00:00Z",
-            )
+        tx.mappings.remember_batch(
+            [
+                EventMappingRecord(
+                    id=f"seed-map-{index}",
+                    source_id="src-batch",
+                    external_id=f"seed-{index}",
+                    ical_uid=f"uid-{index}",
+                    external_version="v1",
+                    last_synced_at="2026-01-01T00:00:00Z",
+                )
+                for index in range(200)
+            ]
+        )
 
     selects: list[str] = []
 
@@ -227,11 +266,12 @@ def test_remember_batch_scopes_select_and_duplicate_keys_are_idempotent(
     assert "seed-0" not in selects[0]
 
     with uow.begin() as tx:
-        dup = tx.mappings.get_by_external("src-batch", "dup")
-        assert dup is not None
-        assert dup.external_version == "v2"
-        assert tx.mappings.get_by_external("src-batch", "fresh") is not None
-        assert len(tx.mappings.list_for_source("src-batch")) == 202
+        rows = {
+            row.external_id: row for row in tx.mappings.list_for_source("src-batch")
+        }
+        assert rows["dup"].external_version == "v2"
+        assert "fresh" in rows
+        assert len(rows) == 202
 
 
 def test_token_repository_stores_hash_lists_and_revokes(db_engine) -> None:
@@ -317,7 +357,18 @@ def test_integrity_errors_map_to_distinct_codes(db_engine) -> None:
     assert "already in use" not in str(fk_exc.value).lower()
 
     with uow.begin() as tx:
-        tx.mappings.remember("src-1", "ext-1", "uid-1", "v1", "2026-01-01T00:00:00Z")
+        tx.mappings.remember_batch(
+            [
+                EventMappingRecord(
+                    id="map-1",
+                    source_id="src-1",
+                    external_id="ext-1",
+                    ical_uid="uid-1",
+                    external_version="v1",
+                    last_synced_at="2026-01-01T00:00:00Z",
+                )
+            ]
+        )
 
     with pytest.raises(ConflictError) as mapping_exc:
         with uow.begin() as tx:

@@ -74,9 +74,6 @@ class FakeCipher:
         assert stored.startswith("enc:")
         return stored[4:]
 
-    def equal(self, left: str, right: str) -> bool:
-        return left == right
-
 
 class FakeFeedFetcher:
     def __init__(self) -> None:
@@ -172,7 +169,7 @@ def _service(
     audit = FakeAudit()
     settings = _settings()
     uow = SqliteUnitOfWork(engine)
-    coordinator = InProcessSyncCoordinator(engine=engine, clock=clock, audit=audit)
+    coordinator = InProcessSyncCoordinator(uow=uow, clock=clock, audit=audit)
     sources = SourceService(
         uow=uow,
         calendar_store=fake_store,

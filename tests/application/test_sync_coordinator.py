@@ -57,7 +57,8 @@ def _seed(engine, source_id: str = "src-1", kind: SourceKind = SourceKind.ICS) -
 
 def test_acquire_and_background_share_per_source_lock(db_engine) -> None:
     _seed(db_engine)
-    coordinator = InProcessSyncCoordinator(engine=db_engine, clock=SystemClock())
+    uow = SqliteUnitOfWork(db_engine)
+    coordinator = InProcessSyncCoordinator(uow=uow, clock=SystemClock())
 
     with coordinator.acquire("src-1"):
         with pytest.raises(SyncBusyError):
@@ -98,15 +99,20 @@ def _hold_acquire(
         flag.set()
 
 
-def test_run_records_ok_and_error_mappings(db_engine) -> None:
+def test_background_records_ok_and_error_mappings(db_engine) -> None:
     _seed(db_engine)
-    coordinator = InProcessSyncCoordinator(engine=db_engine, clock=SystemClock())
+    uow = SqliteUnitOfWork(db_engine)
+    coordinator = InProcessSyncCoordinator(uow=uow, clock=SystemClock())
 
-    stats = coordinator.run(
-        "src-1", actor="scheduler", work=lambda: RunStats(seen=3, upserted=2, deleted=1)
-    )
-    assert stats.upserted == 2
-    assert coordinator.wait_for("src-1", timeout=1) == "ok"
+    done = threading.Event()
+
+    def ok_work() -> RunStats:
+        done.set()
+        return RunStats(seen=3, upserted=2, deleted=1)
+
+    coordinator.start_background("src-1", actor="scheduler", work=ok_work)
+    assert done.wait(2)
+    assert coordinator.wait_for("src-1", timeout=2) == "ok"
 
     cases = [
         (CapacityError("over"), CAPACITY_MESSAGE),
@@ -114,14 +120,18 @@ def test_run_records_ok_and_error_mappings(db_engine) -> None:
         (FeedFetchError("feed_timeout"), "sentence.feed_timeout"),
         (SyncStoppedError("stopped"), PROCESS_STOPPED),
     ]
-    uow = SqliteUnitOfWork(db_engine)
     for exc, expected in cases:
+        finished = threading.Event()
 
-        def _raise(error: Exception = exc) -> RunStats:
+        def _raise(
+            error: Exception = exc, flag: threading.Event = finished
+        ) -> RunStats:
+            flag.set()
             raise error
 
-        with pytest.raises(type(exc)):
-            coordinator.run("src-1", actor="owner", work=_raise)
+        coordinator.start_background("src-1", actor="owner", work=_raise)
+        assert finished.wait(2)
+        assert coordinator.wait_for("src-1", timeout=2) == "error"
         with uow.begin() as tx:
             state = tx.sync_states.get("src-1")
             assert state is not None
@@ -131,7 +141,8 @@ def test_run_records_ok_and_error_mappings(db_engine) -> None:
 
 def test_stop_all_signals_background_work(db_engine) -> None:
     _seed(db_engine)
-    coordinator = InProcessSyncCoordinator(engine=db_engine, clock=SystemClock())
+    uow = SqliteUnitOfWork(db_engine)
+    coordinator = InProcessSyncCoordinator(uow=uow, clock=SystemClock())
     started = threading.Event()
     release = threading.Event()
 
@@ -155,7 +166,8 @@ def test_stop_all_signals_background_work(db_engine) -> None:
 
 def test_scheduler_tick_pause_and_shutdown(db_engine) -> None:
     _seed(db_engine)
-    coordinator = InProcessSyncCoordinator(engine=db_engine, clock=SystemClock())
+    uow = SqliteUnitOfWork(db_engine)
+    coordinator = InProcessSyncCoordinator(uow=uow, clock=SystemClock())
     ticks: list[object] = []
 
     class _Driver:

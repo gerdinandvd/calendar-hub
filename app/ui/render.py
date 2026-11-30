@@ -17,7 +17,12 @@ templates = Jinja2Templates(directory=_ADMIN)
 
 
 def _health_view(request: Request) -> dict[str, object]:
-    report = health_report(request.app.state.engine, request.app.state.radicale)
+    report = health_report(
+        request.app.state.engine,
+        request.app.state.calendar_store,
+        request.app.state.settings,
+        request.app.state.clock,
+    )
     shown = dict(report)
     for key in ("radicale_error", "litestream_error", "kopia_error"):
         shown[key] = _sentence(request, str(report.get(key) or ""))
@@ -95,9 +100,7 @@ def _sync_rows(request: Request) -> list[dict]:
                 "id": item.id,
                 "name": item.name,
                 "kind": item.kind,
-                "kind_label": item.kind_label,
                 "status": item.status,
-                "status_label": item.status_label,
                 "last_success_at": item.last_success_at,
                 "last_error_at": item.last_error_at,
                 "last_error_message": _sentence(request, message) if message else "",

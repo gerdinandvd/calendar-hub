@@ -32,26 +32,7 @@ class SourceRepository(Protocol):
 class MappingRepository(Protocol):
     """ICS external-id reconciliation only. Not used for agent event identity."""
 
-    def get_by_external(
-        self, source_id: str, external_id: str
-    ) -> EventMappingRecord | None: ...
-
-    def list_live(self, source_id: str) -> list[EventMappingRecord]: ...
-
     def list_for_source(self, source_id: str) -> list[EventMappingRecord]: ...
-
-    def remember(
-        self,
-        source_id: str,
-        external_id: str,
-        ical_uid: str,
-        version: str,
-        when: str,
-        *,
-        mapping_id: str | None = None,
-    ) -> str: ...
-
-    def remember_delete(self, mapping_id: str, when: str) -> None: ...
 
     def remember_delete_batch(self, mapping_ids: list[str], when: str) -> None: ...
 
@@ -88,8 +69,8 @@ class SecretStore(Protocol):
     def delete(self, source_id: str) -> None: ...
 
 
-class UnitOfWork(Protocol):
-    """Transactional boundary over repositories."""
+class Transaction(Protocol):
+    """Repositories available inside one UnitOfWork.begin() scope."""
 
     sources: SourceRepository
     mappings: MappingRepository
@@ -97,8 +78,8 @@ class UnitOfWork(Protocol):
     tokens: TokenRepository
     secrets: SecretStore
 
-    def begin(self) -> AbstractContextManager[UnitOfWork]: ...
 
-    def commit(self) -> None: ...
+class UnitOfWork(Protocol):
+    """Transactional boundary that yields a Transaction."""
 
-    def rollback(self) -> None: ...
+    def begin(self) -> AbstractContextManager[Transaction]: ...

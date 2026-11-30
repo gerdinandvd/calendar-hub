@@ -16,6 +16,10 @@ def bind(agent_service: AgentService) -> None:
     RUNTIME.agent_service = agent_service
 
 
+def clear() -> None:
+    RUNTIME.agent_service = None
+
+
 def require() -> AgentService:
     if RUNTIME.agent_service is None:
         raise RuntimeError("MCP runtime is not ready.")

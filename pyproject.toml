@@ -137,11 +137,11 @@ root_package = "app"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "UI, API, and MCP must not import adapters or log directly"
+name = "UI, health HTTP, and MCP must not import adapters or log directly"
 type = "forbidden"
 source_modules = [
     "app.ui",
-    "app.api",
+    "app.health_http",
     "app.mcp",
 ]
 forbidden_modules = [
@@ -156,7 +156,7 @@ name = "Layered architecture"
 type = "layers"
 layers = [
     "app.main",
-    "app.api | app.ui | app.mcp",
+    "app.health_http | app.ui | app.mcp",
     "app.application | app.health | app.i18n",
     "app.adapters",
     "app.ports | app.config",
@@ -171,7 +171,7 @@ forbidden_modules = [
     "app.ports",
     "app.config",
     "app.main",
-    "app.api",
+    "app.health_http",
     "app.ui",
     "app.mcp",
     "app.application",
@@ -193,7 +193,7 @@ source_modules = ["app.ports"]
 forbidden_modules = [
     "app.config",
     "app.main",
-    "app.api",
+    "app.health_http",
     "app.ui",
     "app.mcp",
     "app.application",
@@ -214,7 +214,7 @@ forbidden_modules = [
     "app.domain",
     "app.ports",
     "app.main",
-    "app.api",
+    "app.health_http",
     "app.ui",
     "app.mcp",
     "app.application",
@@ -231,7 +231,7 @@ type = "forbidden"
 source_modules = ["app.application"]
 forbidden_modules = [
     "app.main",
-    "app.api",
+    "app.health_http",
     "app.ui",
     "app.mcp",
     "app.health",
@@ -248,10 +248,12 @@ forbidden_modules = [
 allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
-name = "UI must not import the API router package"
+name = "Health must not read process environment directly"
 type = "forbidden"
-source_modules = ["app.ui"]
-forbidden_modules = ["app.api"]
+source_modules = ["app.health"]
+forbidden_modules = ["os"]
+# Settings may use os; health must take frozen Settings instead of calling os itself.
+allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
 name = "Adapters must not import presentation or application"
@@ -259,7 +261,7 @@ type = "forbidden"
 source_modules = ["app.adapters"]
 forbidden_modules = [
     "app.main",
-    "app.api",
+    "app.health_http",
     "app.ui",
     "app.mcp",
     "app.application",

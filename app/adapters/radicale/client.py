@@ -1,4 +1,4 @@
-"""CalDAV CalendarStore with connection pooling, REPORT query, and multiget."""
+"""CalDAV CalendarStore with connection pooling and REPORT query."""
 
 from __future__ import annotations
 
@@ -142,22 +142,6 @@ class RadicaleCalendarStore:
         end: datetime | None = None,
     ) -> list[tuple[str, bytes]]:
         body = _calendar_query_body(start, end)
-        status, _headers, payload = self._call(
-            "REPORT",
-            path,
-            body,
-            depth="1",
-            content_type="application/xml; charset=utf-8",
-        )
-        if status not in {200, 207}:
-            logger.error("radicale_error method=REPORT status=%s", status)
-            raise CalendarStoreError("The calendar could not be saved.")
-        return _parse_calendar_responses(payload, path)
-
-    def multiget_events(self, path: str, hrefs: list[str]) -> list[tuple[str, bytes]]:
-        if not hrefs:
-            return []
-        body = _calendar_multiget_body(hrefs)
         status, _headers, payload = self._call(
             "REPORT",
             path,
@@ -382,18 +366,6 @@ def _calendar_query_body(start: datetime | None, end: datetime | None) -> bytes:
         f'<C:comp-filter name="VEVENT">{time_range}</C:comp-filter>'
         "</C:comp-filter></C:filter>"
         "</C:calendar-query>"
-    )
-    return xml.encode("utf-8")
-
-
-def _calendar_multiget_body(hrefs: list[str]) -> bytes:
-    href_xml = "".join(f"<D:href>{escape(href)}</D:href>" for href in hrefs)
-    xml = (
-        '<?xml version="1.0" encoding="utf-8"?>'
-        '<C:calendar-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">'
-        "<D:prop><D:getetag/><C:calendar-data/></D:prop>"
-        f"{href_xml}"
-        "</C:calendar-multiget>"
     )
     return xml.encode("utf-8")
 

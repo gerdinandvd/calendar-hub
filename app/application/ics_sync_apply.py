@@ -6,7 +6,6 @@ import threading
 import uuid
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from typing import Any
 
 from app.domain.errors import CalendarStoreError, ConflictError, SyncStoppedError
 from app.domain.ical import build_object, with_stored_uid
@@ -19,6 +18,8 @@ from app.domain.ics_sync import (
 )
 from app.domain.types import EventMappingRecord, RunStats, SourceRecord
 from app.ports.calendar_store import CalendarStore
+from app.ports.repositories import UnitOfWork
+from app.ports.system import Clock
 
 _WRITE_WORKERS = 8
 _PARALLEL_AT = 32
@@ -27,9 +28,9 @@ _FLUSH_EVERY = 16
 
 def write_upserts(
     *,
-    uow: Any,
+    uow: UnitOfWork,
     store: CalendarStore,
-    clock: Any,
+    clock: Clock,
     source_id: str,
     collection: str,
     items: list[UpsertPlan],
@@ -70,9 +71,9 @@ def write_upserts(
 
 def apply_deletes(
     *,
-    uow: Any,
+    uow: UnitOfWork,
     store: CalendarStore,
-    clock: Any,
+    clock: Clock,
     collection: str,
     items: list[DeletePlan],
     stop: Callable[[], bool],
@@ -117,9 +118,9 @@ def apply_deletes(
 
 def apply_feed_meta(
     *,
-    uow: Any,
+    uow: UnitOfWork,
     store: CalendarStore,
-    clock: Any,
+    clock: Clock,
     source_id: str,
     collection: str,
     cal_name: str | None,
@@ -169,7 +170,7 @@ def apply_feed_meta(
         )
 
 
-def _flush_mappings(uow: Any, pending: list[EventMappingRecord]) -> None:
+def _flush_mappings(uow: UnitOfWork, pending: list[EventMappingRecord]) -> None:
     if not pending:
         return
     batch = list(pending)
@@ -344,7 +345,7 @@ def _source_meta(
 
 
 def _save_feed_meta(
-    uow: Any, source_id: str, *, plan: FeedMetaPlan, stamp: str
+    uow: UnitOfWork, source_id: str, *, plan: FeedMetaPlan, stamp: str
 ) -> None:
     with uow.begin() as tx:
         row = tx.sources.get(source_id)
@@ -362,7 +363,7 @@ def _save_feed_meta(
 
 def _recover_rename_conflict(
     *,
-    uow: Any,
+    uow: UnitOfWork,
     store: CalendarStore,
     source_id: str,
     collection: str,

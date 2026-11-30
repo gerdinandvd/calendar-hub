@@ -115,5 +115,5 @@ Binding work items live in the PR #10 agent execution canvas. Do not treat Phase
 - [x] Phase B — Event identity & path safety: href slug in opaque event_id; reject path-unsafe identities in encode/decode/event_path; validate secret before create_event PUT
 - [x] Phase C — Security (RRULE denylist, XFF trust, KOPIA required, hub proxy secret)
 - [x] Phase D — ICS scale (remember_batch, capacity, feed-meta soft-fail)
-- [ ] Phase E — Architecture honesty (UnitOfWork/Transaction, health→Settings, dead code)
+- [x] Phase E — Architecture honesty (UnitOfWork/Transaction, health→Settings, dead code)
 - [ ] Phase F — Expand/scheduler/MCP E2E REPORT; docs honesty; rebalance tests

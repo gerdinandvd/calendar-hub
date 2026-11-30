@@ -18,7 +18,6 @@ MAX_AUTH_HEADER = 4096
 class KindStyle:
     color: str
     color_name: str
-    label: str
 
 
 @dataclass(frozen=True)
@@ -30,16 +29,8 @@ class IcsReady:
 
 
 KIND_STYLES: dict[str, KindStyle] = {
-    "private": KindStyle("#1a73e8", "blue", "Private"),
-    "ics": KindStyle("#f9ab00", "yellow", "External ICS"),
-}
-
-STATUS_LABELS = {
-    "idle": "not yet started",
-    "running": "busy",
-    "ok": "succeeded",
-    "error": "error",
-    "na": "not applicable",
+    "private": KindStyle("#1a73e8", "blue"),
+    "ics": KindStyle("#f9ab00", "yellow"),
 }
 
 
@@ -172,30 +163,6 @@ def validate_ics_create(
         ics_authorization_header,
     )
     return cleaned, zone, bit, ready
-
-
-def validate_ics_update(
-    name: str | None,
-    timezone_name: str | None,
-    enabled: bool | None,
-    *,
-    ics_url: str | None = None,
-    ics_allow_http: bool | None = None,
-    poll_seconds: int | None = None,
-    ics_authorization_header: str | None = None,
-    clear_ics_authorization: bool = False,
-    require_ics_fields: bool = False,
-) -> None:
-    validate_private_update(name, timezone_name, enabled)
-    if not require_ics_fields:
-        return
-    _ = (
-        ics_url,
-        ics_allow_http,
-        poll_seconds,
-        ics_authorization_header,
-        clear_ics_authorization,
-    )
 
 
 def prepare_ics_fields(

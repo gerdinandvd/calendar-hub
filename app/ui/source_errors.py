@@ -27,79 +27,67 @@ _FIELD_KEYS = {
 }
 
 _VALIDATION_CODES = {
-    "confirm_required": (422, "sentence.confirm_delete", None),
-    "invalid_enabled": (422, "sentence.enabled", None),
-    "not_private": (422, "sentence.fields_ics", None),
-    "not_ics": (422, "sentence.fields_ics", None),
-    "sync_not_supported": (422, "sentence.sync_unused", "sync_not_supported"),
-    "sync_disabled": (422, "sentence.sync_off", "sync_disabled"),
+    "confirm_required": "sentence.confirm_delete",
+    "invalid_enabled": "sentence.enabled",
+    "not_private": "sentence.fields_ics",
+    "not_ics": "sentence.fields_ics",
+    "sync_not_supported": "sentence.sync_unused",
+    "sync_disabled": "sentence.sync_off",
+    "empty_scopes": "sentence.empty_scopes",
+    "invalid_scopes": "sentence.invalid_scopes",
+    "empty_name": "sentence.enter_name",
 }
 
 
 @dataclass
 class SourceFailure:
-    status: int
-    error: str
     detail: str
     fields: dict[str, str] = field(default_factory=dict)
 
 
 def make_failure(
-    status: int,
     detail: str,
     fields: dict[str, str] | None = None,
-    *,
-    error: str | None = None,
 ) -> SourceFailure:
-    found = fields or {}
-    if error is not None:
-        code = error
-    elif status == 404:
-        code = "not_found"
-    elif status >= 500:
-        code = "internal_error"
-    else:
-        code = "invalid_request"
-    return SourceFailure(status=status, error=code, detail=detail, fields=found)
+    return SourceFailure(detail=detail, fields=fields or {})
 
 
 def make_field_failure(name: str, message: str) -> SourceFailure:
-    return make_failure(422, message, {name: message})
+    return make_failure(message, {name: message})
 
 
 def domain_to_failure(exc: DomainError) -> SourceFailure:
     """Translate a domain error into the UI SourceFailure shape used by forms."""
 
     if isinstance(exc, NotFoundError):
-        return make_failure(404, "sentence.not_found")
+        return make_failure("sentence.not_found")
     if isinstance(exc, SyncBusyError):
-        return make_failure(409, "sentence.sync_running", error="sync_running")
+        return make_failure("sentence.sync_running")
     if isinstance(exc, CapacityError):
         if exc.code == "max_events":
-            return make_failure(422, "sentence.capacity")
-        return make_failure(422, "sentence.max_sources")
+            return make_failure("sentence.capacity")
+        return make_failure("sentence.max_sources")
     if isinstance(exc, ConflictError):
         return make_field_failure(exc.field or "name", "sentence.name_used")
     if isinstance(exc, ConfigurationError):
-        return make_failure(500, str(exc) if str(exc) else "sentence.secret_key")
+        return make_failure(str(exc) if str(exc) else "sentence.secret_key")
     if isinstance(exc, SecretKeyError):
-        return make_failure(500, "sentence.secret_key")
+        return make_failure("sentence.secret_key")
     if isinstance(exc, CalendarStoreError):
         if exc.operation == "delete":
-            return make_failure(500, "sentence.calendar_deleted")
-        return make_failure(500, "sentence.calendar_saved")
+            return make_failure("sentence.calendar_deleted")
+        return make_failure("sentence.calendar_saved")
     if isinstance(exc, ValidationError):
         mapped = _VALIDATION_CODES.get(exc.code)
         if mapped is not None:
-            status, detail, error = mapped
-            return make_failure(status, detail, error=error)
+            return make_failure(mapped)
         fields = {
             name: _FIELD_KEYS.get(code, code) for name, code in exc.fields.items()
         }
         if fields:
-            return make_failure(422, " ".join(fields.values()), fields)
-        return make_failure(422, "sentence.enter_name")
-    return make_failure(500, "sentence.calendar_saved")
+            return make_failure(" ".join(fields.values()), fields)
+        return make_failure("sentence.enter_name")
+    return make_failure("sentence.calendar_saved")
 
 
 def view_as_dict(view) -> dict:
@@ -108,7 +96,6 @@ def view_as_dict(view) -> dict:
     payload = {
         "id": view.id,
         "kind": view.kind,
-        "kind_label": view.kind_label,
         "name": view.name,
         "color": view.color,
         "color_name": view.color_name,
@@ -117,7 +104,6 @@ def view_as_dict(view) -> dict:
         "enabled": view.enabled,
         "timezone": view.timezone,
         "status": view.status,
-        "status_label": view.status_label,
         "created_at": view.created_at,
         "updated_at": view.updated_at,
     }

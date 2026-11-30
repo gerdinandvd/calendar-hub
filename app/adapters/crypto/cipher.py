@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
-import hmac
 import os
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -38,13 +36,6 @@ class AesGcmCipher:
         except Exception as exc:
             raise SecretKeyError("The secret key is not configured.") from exc
         return plain.decode("utf-8")
-
-    def equal(self, left: str, right: str) -> bool:
-        digest = hashlib.sha256
-        return hmac.compare_digest(
-            digest(left.encode("utf-8")).digest(),
-            digest(right.encode("utf-8")).digest(),
-        )
 
 
 def _decode_key(raw: str) -> bytes:
