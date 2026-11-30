@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from urllib.parse import quote
 
+from app.domain.errors import ValidationError
 from app.domain.time_values import timezone_ok
 from app.domain.types import (
     CalendarObject,
@@ -92,9 +93,38 @@ def deterministic_ical_uid(source_id: str, external_id: str) -> str:
     return str(uuid.uuid5(_ICAL_UID_NAMESPACE, f"{source_id}\0{external_id}"))
 
 
+def is_safe_event_resource_id(resource_id: str) -> bool:
+    """True when resource_id is a single path segment safe for CalDAV hrefs."""
+
+    if not isinstance(resource_id, str) or not resource_id:
+        return False
+    if resource_id in {".", ".."}:
+        return False
+    if "/" in resource_id or "\\" in resource_id or "\0" in resource_id:
+        return False
+    return not any(ord(char) < 32 or ord(char) == 127 for char in resource_id)
+
+
+def validate_event_resource_id(resource_id: str) -> str:
+    """Reject empty, path separators, controls, and '..' before building event paths."""
+
+    if not is_safe_event_resource_id(resource_id):
+        raise ValidationError("Invalid event identity.", code="invalid_event_id")
+    return resource_id
+
+
 def event_path(collection_path: str, ical_uid: str) -> str:
+    """Build a collection-child href. Rejects path-unsafe resource identities."""
+
+    validate_event_resource_id(ical_uid)
     base = collection_path if collection_path.endswith("/") else f"{collection_path}/"
-    return f"{base}{quote(ical_uid, safe='')}.ics"
+    segment = quote(ical_uid, safe="")
+    path = f"{base}{segment}.ics"
+    parent = collection_path.rstrip("/")
+    # Final href must be a direct child of the collection (no escaped traversal).
+    if not path.startswith(f"{parent}/") or "/" in path[len(parent) + 1 :]:
+        raise ValidationError("Invalid event identity.", code="invalid_event_id")
+    return path
 
 
 def plan_snapshot(

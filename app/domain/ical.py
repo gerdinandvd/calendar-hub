@@ -345,9 +345,14 @@ def _project(
 ) -> tuple[CalendarEvent, bool, str]:
     found = _index(props)
     uid = _text_value(found, "UID")
-    if uid is None or not uid.strip() or any(char in uid for char in "\r\n"):
+    if uid is None or not uid.strip():
         raise CalendarParseError()
     uid = uid.strip()
+    # Reject controls / NUL so UID text cannot smuggle path-unsafe bytes into
+    # downstream identity handling. Path separators are allowed in feed UIDs
+    # because ICS ingest rewrites stored hrefs via deterministic_ical_uid.
+    if any(ord(char) < 32 or ord(char) == 127 for char in uid):
+        raise CalendarParseError()
     stamp = _plain(found, "DTSTAMP")
     recurrence = _first(found, "RECURRENCE-ID")
     is_master = recurrence is None

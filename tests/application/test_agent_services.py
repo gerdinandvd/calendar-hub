@@ -19,12 +19,13 @@ from app.adapters.system import InMemoryConfirmStore, InMemoryRateLimiter
 from app.application.agent import AgentService
 from app.application.tokens import TokenService
 from app.config import Settings
-from app.domain.agent import encode_event_id, hash_token
+from app.domain.agent import decode_event_id, encode_event_id, hash_token
 from app.domain.errors import (
     CapacityError,
     ForbiddenError,
     NotFoundError,
     RateLimitedError,
+    SecretKeyError,
     UnauthorizedError,
     ValidationError,
 )
@@ -188,11 +189,12 @@ def test_token_service_stores_hash_only_and_revoke_blocks_auth(tmp_path: Path) -
 
 
 def test_list_and_search_use_report_with_zero_sqlite_writes(tmp_path: Path) -> None:
-    engine, store, _coord, _audit, _tokens, agent, _settings = _harness(tmp_path)
+    engine, store, _coord, _audit, _tokens, agent, settings = _harness(tmp_path)
     try:
-        store.events["/owner/priv-1/raw-caldav.ics"] = (
+        # href stem ≠ iCalendar UID (common for CalDAV clients).
+        store.events["/owner/priv-1/random-slug.ics"] = (
             b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n"
-            b"UID:raw-caldav\r\nDTSTAMP:20310501T000000Z\r\n"
+            b"UID:other-uid-value\r\nDTSTAMP:20310501T000000Z\r\n"
             b"DTSTART;TZID=UTC:20310502T090000\r\n"
             b"DTEND;TZID=UTC:20310502T100000\r\n"
             b"SUMMARY:Sync Check\r\nDESCRIPTION:\r\nLOCATION:\r\n"
@@ -209,6 +211,10 @@ def test_list_and_search_use_report_with_zero_sqlite_writes(tmp_path: Path) -> N
         )
         assert len(listed["events"]) == 1
         event_id = listed["events"][0]["id"]
+        assert decode_event_id(event_id, secret=settings.secret_key) == (
+            "priv-1",
+            "random-slug",
+        )
         # Structural check: 1 CalDAV REPORT query per enabled calendar, 0 GETs.
         query_paths = [call[1] for call in store.calls if call[0] == "query"]
         assert sorted(query_paths) == ["/owner/ics-ics-1/", "/owner/priv-1/"]
@@ -579,4 +585,148 @@ def test_mcp_tool_error_branches(
         )
     finally:
         mcp_runtime.RUNTIME.agent_service = prev
+        engine.dispose()
+
+
+def test_agent_event_id_uses_href_slug_for_get_update_delete(tmp_path: Path) -> None:
+    """B1: list→mutate must resolve when CalDAV href stem ≠ UID."""
+
+    engine, store, _coord, _audit, _tokens, agent, settings = _harness(tmp_path)
+    try:
+        store.events["/owner/priv-1/random.ics"] = (
+            b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n"
+            b"UID:other\r\nDTSTAMP:20310501T000000Z\r\n"
+            b"DTSTART;TZID=UTC:20310502T090000\r\n"
+            b"DTEND;TZID=UTC:20310502T100000\r\n"
+            b"SUMMARY:Href Slug\r\nDESCRIPTION:\r\nLOCATION:\r\n"
+            b"END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        actor = VerifiedToken(
+            id="tok-1",
+            name="rw",
+            scopes=frozenset({"calendars:read", "calendars:write"}),
+        )
+        listed = agent.list_or_search_events(
+            actor=actor,
+            mode="list",
+            window_from="2031-05-01T00:00:00",
+            window_to="2031-05-05T00:00:00",
+        )
+        event_id = listed["events"][0]["id"]
+        assert decode_event_id(event_id, secret=settings.secret_key) == (
+            "priv-1",
+            "random",
+        )
+
+        got = agent.get_event(actor=actor, event_id=event_id)
+        assert got["summary"] == "Href Slug"
+
+        # Encoding the UID instead of the href stem must not resolve the resource.
+        uid_id = encode_event_id("priv-1", "other", secret=settings.secret_key)
+        with pytest.raises(NotFoundError):
+            agent.get_event(actor=actor, event_id=uid_id)
+
+        updated = agent.update_event(
+            actor=actor, event_id=event_id, payload={"summary": "Patched"}
+        )
+        assert updated["summary"] == "Patched"
+        assert b"SUMMARY:Patched" in store.events["/owner/priv-1/random.ics"]
+
+        preview = agent.delete_event(actor=actor, event_id=event_id)
+        deleted = agent.delete_event(
+            actor=actor,
+            event_id=event_id,
+            confirm_token=preview["confirm_token"],
+        )
+        assert deleted == {"ok": True, "id": event_id}
+        assert "/owner/priv-1/random.ics" not in store.events
+    finally:
+        engine.dispose()
+
+
+def test_agent_rejects_path_escape_via_opaque_event_id(tmp_path: Path) -> None:
+    """B2: crafted resource identity never escapes the source collection."""
+
+    engine, store, _coord, _audit, _tokens, agent, settings = _harness(tmp_path)
+    try:
+        actor = VerifiedToken(
+            id="tok-1",
+            name="rw",
+            scopes=frozenset({"calendars:read", "calendars:write"}),
+        )
+        # Plant a sibling collection event that a ../ escape might reach.
+        store.events["/owner/ics-x/y.ics"] = (
+            b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n"
+            b"UID:escaped\r\nDTSTAMP:20310501T000000Z\r\n"
+            b"DTSTART;TZID=UTC:20310502T090000\r\n"
+            b"DTEND;TZID=UTC:20310502T100000\r\n"
+            b"SUMMARY:Outside\r\nDESCRIPTION:\r\nLOCATION:\r\n"
+            b"END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        store.events["/owner/priv-1/safe.ics"] = (
+            b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n"
+            b"UID:safe\r\nDTSTAMP:20310501T000000Z\r\n"
+            b"DTSTART;TZID=UTC:20310502T110000\r\n"
+            b"DTEND;TZID=UTC:20310502T120000\r\n"
+            b"SUMMARY:Inside\r\nDESCRIPTION:\r\nLOCATION:\r\n"
+            b"END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+
+        # Unsigned / path-unsafe opaque ids fail closed.
+        with pytest.raises(NotFoundError):
+            agent.get_event(actor=actor, event_id="v1.not-real.mac")
+        with pytest.raises(ValidationError):
+            encode_event_id("priv-1", "../ics-x/y", secret=settings.secret_key)
+        with pytest.raises(ValidationError):
+            encode_event_id("priv-1", "a/b", secret=settings.secret_key)
+
+        # Unsafe href stems are skipped on list (never signed into MCP ids).
+        store.events["/owner/priv-1/a%2Fb.ics"] = store.events["/owner/priv-1/safe.ics"]
+        # Fake stores keys literally; plant a stem that uid_from_href would decode
+        # to a slash-containing identity only if the key used a real slash — which
+        # list_event_hrefs would treat as nested. Ensure nested keys are ignored.
+        listed = agent.list_or_search_events(
+            actor=actor,
+            mode="list",
+            window_from="2031-05-01T00:00:00",
+            window_to="2031-05-05T00:00:00",
+            calendars=["priv-1"],
+        )
+        ids = {item["id"] for item in listed["events"]}
+        for event_id in ids:
+            source_id, resource_id = decode_event_id(
+                event_id, secret=settings.secret_key
+            )
+            assert source_id == "priv-1"
+            assert "/" not in resource_id
+            assert ".." not in resource_id
+    finally:
+        engine.dispose()
+
+
+def test_create_event_validates_secret_before_put(tmp_path: Path) -> None:
+    """B3: missing secret must not leave an orphan Radicale href."""
+
+    engine, store, _coord, _audit, _tokens, agent, settings = _harness(tmp_path)
+    try:
+        object.__setattr__(settings, "secret_key", "")
+        actor = VerifiedToken(
+            id="tok-1",
+            name="rw",
+            scopes=frozenset({"calendars:write"}),
+        )
+        with pytest.raises(SecretKeyError):
+            agent.create_event(
+                actor=actor,
+                payload={
+                    "calendar": "priv-1",
+                    "summary": "Orphan?",
+                    "start": "2031-05-02T09:00:00",
+                    "end": "2031-05-02T10:00:00",
+                    "timezone": "UTC",
+                },
+            )
+        assert store.events == {}
+        assert not any(call[0] == "put" for call in store.calls)
+    finally:
         engine.dispose()

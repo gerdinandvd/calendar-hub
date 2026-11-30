@@ -80,10 +80,12 @@ from app.domain.ics_sync import (
     deterministic_ical_uid,
     dump_cursor,
     event_path,
+    is_safe_event_resource_id,
     load_cursor,
     plan_feed_meta,
     plan_snapshot,
     select_due_source_ids,
+    validate_event_resource_id,
 )
 from app.domain.sources import (
     DEFAULT_POLL_SECONDS,
@@ -226,6 +228,7 @@ __all__ = [
     "hash_token",
     "ics_collection_path",
     "iso_out",
+    "is_safe_event_resource_id",
     "load_cursor",
     "map_rrule",
     "map_status",
@@ -249,6 +252,7 @@ __all__ = [
     "timezone_ok",
     "to_calendar_event",
     "uid_from_href",
+    "validate_event_resource_id",
     "validate_ics_auth_header",
     "validate_ics_create",
     "validate_ics_update",
