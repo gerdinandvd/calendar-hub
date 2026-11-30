@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -191,8 +192,11 @@ def test_windows_cursors_and_budget() -> None:
     }
     fitted = fit_response_budget(body, 0, max_bytes=1024)
     assert fitted["pagination"]["truncated"] is True
-    assert fitted["pagination"]["count"] == 10
-    assert fitted["pagination"]["next_cursor"] == encode_cursor(10)
+    assert 1 <= fitted["pagination"]["count"] < 20
+    assert fitted["pagination"]["next_cursor"] == encode_cursor(
+        fitted["pagination"]["count"]
+    )
+    assert len(json.dumps(fitted, ensure_ascii=False).encode("utf-8")) <= 1024
     assert MAX_RESPONSE_BYTES == 1024 * 1024
 
 
@@ -339,7 +343,7 @@ def test_window_and_budget_boundary_cases() -> None:
     with pytest.raises(ValidationError):
         parse_window("2030-01-01", "2031-01-03")
 
-    # Under budget stays untouched; single oversized item still keeps 1 event with offset cursor.
+    # Under budget stays untouched; single oversized item keeps 1 event without inventing cursor.
     small = {
         "events": [{"id": "e0", "summary": "hi"}],
         "pagination": {"count": 1, "truncated": False, "next_cursor": None},
@@ -352,5 +356,6 @@ def test_window_and_budget_boundary_cases() -> None:
     }
     trimmed = fit_response_budget(single_big, 5, max_bytes=50)
     assert trimmed["pagination"]["count"] == 1
-    assert trimmed["pagination"]["truncated"] is True
-    assert trimmed["pagination"]["next_cursor"] == encode_cursor(6)
+    assert trimmed["pagination"]["truncated"] is False
+    assert trimmed["pagination"]["next_cursor"] is None
+    assert trimmed["events"] == single_big["events"]

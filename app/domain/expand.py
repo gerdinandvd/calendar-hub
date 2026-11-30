@@ -32,7 +32,14 @@ def expand_object(
         if item.recurrence_id is not None
     }
     rules = list(master.rrules)[:_MAX_RRULES]
-    if not rules and master.recurrence_id is None:
+    # Fast path only for plain singles: no rules, rdates, exdates, or overrides.
+    if (
+        not rules
+        and not master.rdates
+        and not master.exdates
+        and not exceptions
+        and master.recurrence_id is None
+    ):
         if _overlaps_window(master, window_start, window_end):
             return [
                 Occurrence(
@@ -122,16 +129,18 @@ def _occurrence_starts(
         and isinstance(dtstart, date)
         and not isinstance(dtstart, datetime)
     ):
-        # dateutil emits naive datetimes from a date dtstart; use UTC midnight so
-        # window comparisons stay offset-aware.
-        dtstart = datetime(dtstart.year, dtstart.month, dtstart.day, tzinfo=UTC)
-    if not rules:
-        return [dtstart]
+        # Naive midnight keeps DATE UNTIL compatible with dateutil; window
+        # comparisons go through _as_datetime which treats naive as UTC.
+        dtstart = datetime(dtstart.year, dtstart.month, dtstart.day)
     moments: list[datetime | date] = []
     bound_start = _as_datetime(window_start)
     bound_end = _as_datetime(window_end)
+    lookback = _effective_duration(master)
+    scan_start = bound_start - lookback
     deadline = time.monotonic() + _MAX_EXPAND_SECONDS
     steps_left = _MAX_ITERATIONS
+    if not rules:
+        moments.append(dtstart)
     for rule in rules:
         if steps_left <= 0 or time.monotonic() >= deadline:
             break
@@ -144,7 +153,9 @@ def _occurrence_starts(
             # patterns (e.g. Feb 30) terminate inside dateutil. rruleset has no
             # replace(); COUNT already bounds generation (avoid count+until).
             if isinstance(parsed, rrule) and getattr(parsed, "_count", None) is None:
-                parsed = parsed.replace(until=bound_end)
+                parsed = parsed.replace(
+                    until=_until_cap(parsed, bound_end, master.all_day)
+                )
         except (ValueError, TypeError, OverflowError):
             continue
         try:
@@ -153,7 +164,7 @@ def _occurrence_starts(
                 if steps_left < 0 or time.monotonic() >= deadline:
                     break
                 aware = _as_datetime(moment)
-                if aware < bound_start:
+                if aware < scan_start:
                     continue
                 if aware > bound_end:
                     break
@@ -164,9 +175,38 @@ def _occurrence_starts(
             continue
     for mark in master.rdates[:_MAX_RDATES]:
         moment = _to_moment(mark.value, mark.all_day, mark.timezone or master.timezone)
-        if bound_start <= _as_datetime(moment) <= bound_end:
+        aware = _as_datetime(moment)
+        if scan_start <= aware <= bound_end:
             moments.append(moment)
     return moments
+
+
+def _until_cap(parsed: rrule, bound_end: datetime, all_day: bool) -> datetime:
+    """Earlier of existing UNTIL and window end, matching dtstart tz awareness."""
+    if all_day:
+        cap: datetime = datetime(
+            bound_end.year,
+            bound_end.month,
+            bound_end.day,
+            bound_end.hour,
+            bound_end.minute,
+            bound_end.second,
+        )
+    else:
+        cap = bound_end
+    existing = getattr(parsed, "_until", None)
+    if existing is None:
+        return cap
+    if isinstance(existing, datetime):
+        if all_day and existing.tzinfo is not None:
+            existing = existing.replace(tzinfo=None)
+        elif not all_day:
+            existing = _as_datetime(existing)
+    else:
+        existing = datetime(existing.year, existing.month, existing.day)
+        if not all_day:
+            existing = existing.replace(tzinfo=UTC)
+    return existing if existing < cap else cap
 
 
 def _duration(event: CalendarEvent) -> timedelta | None:
@@ -177,16 +217,20 @@ def _duration(event: CalendarEvent) -> timedelta | None:
     return _as_datetime(end) - _as_datetime(start)
 
 
+def _effective_duration(event: CalendarEvent) -> timedelta:
+    duration = _duration(event)
+    if duration is not None:
+        return duration
+    return timedelta(days=1) if event.all_day else timedelta(hours=1)
+
+
 def _overlaps_window(
     event: CalendarEvent, window_start: datetime, window_end: datetime
 ) -> bool:
     bound_start = _as_datetime(window_start)
     bound_end = _as_datetime(window_end)
     start = _as_datetime(_to_moment(event.start_value, event.all_day, event.timezone))
-    if event.end_value is None:
-        end = start + (timedelta(days=1) if event.all_day else timedelta(hours=1))
-    else:
-        end = _as_datetime(_to_moment(event.end_value, event.all_day, event.timezone))
+    end = start + _effective_duration(event)
     return start < bound_end and end > bound_start
 
 
@@ -241,7 +285,10 @@ def _agent_instant(value: str, all_day: bool) -> str:
 def _mark_key(mark: Mark | None) -> str:
     if mark is None:
         return ""
-    return f"{int(mark.all_day)}:{mark.value}"
+    # Normalize compact seconds the same way occurrence moment keys do, so
+    # EXDATE:...T0900 matches a T090000 occurrence.
+    moment = _to_moment(mark.value, mark.all_day, mark.timezone)
+    return _moment_key(moment, mark.all_day)
 
 
 def _moment_key(moment: datetime | date, all_day: bool) -> str:

@@ -95,6 +95,97 @@ def test_expand_daily_and_all_day_rrule() -> None:
     assert all(item.all_day and item.timezone is None for item in days)
 
 
+def test_expand_rdate_only_series_includes_dtstart_and_rdates() -> None:
+    master = _event(
+        rdates=(
+            Mark(value="20320608T150000", all_day=False, timezone="UTC"),
+            Mark(value="20320609T150000", all_day=False, timezone="UTC"),
+        ),
+    )
+    found = expand_object(
+        CalendarObject(uid="rdate-only", version="1", components=(master,)),
+        datetime(2032, 6, 1, tzinfo=UTC),
+        datetime(2032, 6, 10, tzinfo=UTC),
+    )
+    assert [item.start for item in found] == [
+        "2032-06-01T09:00:00",
+        "2032-06-08T15:00:00",
+        "2032-06-09T15:00:00",
+    ]
+    assert all(item.is_occurrence for item in found)
+
+
+def test_expand_includes_overnight_occurrence_overlapping_window() -> None:
+    overnight = _event(
+        start_value="20320530T230000",
+        end_value="20320531T010000",
+        rrules=("FREQ=DAILY;COUNT=5",),
+    )
+    found = expand_object(
+        CalendarObject(uid="overnight", version="1", components=(overnight,)),
+        datetime(2032, 6, 1, 0, 0, tzinfo=UTC),
+        datetime(2032, 6, 2, 0, 0, tzinfo=UTC),
+    )
+    assert [item.start for item in found] == [
+        "2032-05-31T23:00:00",
+        "2032-06-01T23:00:00",
+    ]
+
+
+def test_expand_exdate_without_seconds_matches_occurrence() -> None:
+    master = _event(
+        rrules=("FREQ=DAILY;COUNT=3",),
+        exdates=(Mark(value="20320602T0900", all_day=False, timezone="UTC"),),
+    )
+    found = expand_object(
+        CalendarObject(uid="exdate-short", version="1", components=(master,)),
+        datetime(2032, 6, 1, tzinfo=UTC),
+        datetime(2032, 6, 10, tzinfo=UTC),
+    )
+    assert [item.start for item in found] == [
+        "2032-06-01T09:00:00",
+        "2032-06-03T09:00:00",
+    ]
+
+
+def test_expand_all_day_until_date_produces_occurrences() -> None:
+    all_day = _event(
+        uid="holiday-until",
+        summary="Holiday",
+        start_value="20320601",
+        end_value="20320602",
+        all_day=True,
+        timezone=None,
+        rrules=("FREQ=DAILY;UNTIL=20320605",),
+    )
+    found = expand_object(
+        CalendarObject(uid="holiday-until", version="1", components=(all_day,)),
+        datetime(2032, 6, 1, tzinfo=UTC),
+        datetime(2032, 6, 10, tzinfo=UTC),
+    )
+    assert [item.start for item in found] == [
+        "2032-06-01",
+        "2032-06-02",
+        "2032-06-03",
+        "2032-06-04",
+        "2032-06-05",
+    ]
+
+
+def test_expand_timed_until_is_not_extended_past_rule() -> None:
+    master = _event(rrules=("FREQ=DAILY;UNTIL=20320603T090000Z",))
+    found = expand_object(
+        CalendarObject(uid="until-cap", version="1", components=(master,)),
+        datetime(2032, 6, 1, tzinfo=UTC),
+        datetime(2032, 6, 10, tzinfo=UTC),
+    )
+    assert [item.start for item in found] == [
+        "2032-06-01T09:00:00",
+        "2032-06-02T09:00:00",
+        "2032-06-03T09:00:00",
+    ]
+
+
 def test_expand_applies_exdate_overrides_and_rdates() -> None:
     master = _event(
         rrules=("FREQ=DAILY;COUNT=4",),

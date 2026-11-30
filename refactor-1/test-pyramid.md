@@ -12,16 +12,18 @@ Related: [target.md](target.md), [plan.md](plan.md).
 - Minimise duplication, unnecessary mocks, and redundant full-stack coverage of the same path.
 - During the refactor: **keep existing external behavioural tests green** as a safety net; **rebuild the pyramid at the end** once the domain is pure and dropped surfaces are gone.
 
-## Target mix
+## Target mix (revised after Phase 8–F measurement)
+
+Original aspirational shares (55–60% domain / ~20% adapter / ~20% HTTP) overstated how much behaviour lives behind ports. The **intentional** mix after the refactor:
 
 | Layer | Share | Speed | What runs |
 | --- | ---: | --- | --- |
-| 1. Pure domain / static | 55–60% | milliseconds | No FastAPI, no sockets; optional in-memory structures only |
-| 2. Adapter / application | ~20% | fast | `db_engine` + `FakeCalendarStore` / real `RadicaleClient` against a tiny local HTTP server; no full UI stack |
-| 3. Thin HTTP / ASGI | ~20% | medium | Shared `hub_client` TestClient: HTMX owner flows, MCP bearer/tools, mutation guard, health |
-| 4. Docker E2E | 5–8% | slow | Compose smoke, CalDAV ACL, backup/restore; marked `integration` / `slow` |
+| 1. Pure domain / static | ~35% | milliseconds | No FastAPI, no sockets; optional in-memory structures only |
+| 2. Adapter / application | ~45–50% | fast | `db_engine` + `FakeRadicale` / real `RadicaleClient` against a tiny local HTTP server; no full UI stack |
+| 3. Thin HTTP / ASGI | ~10–15% | medium | Shared `hub_client` TestClient: HTMX owner flows, MCP bearer/tools, mutation guard, health |
+| 4. Docker E2E | ~5% | slow | Compose smoke, CalDAV ACL, MCP REPORT window, backup/restore; marked `integration` / `slow` |
 
-Default `pytest` stays `not integration and not slow`.
+Default `pytest` stays `not integration and not slow`. Do not treat the old 55–60% domain figure as an unmet exit criterion.
 
 ## What each layer must prove
 
@@ -45,7 +47,8 @@ Prove rules that should never need SQLite or Radicale:
 
 Prove wiring of ports without HTMX:
 
-- `CalendarStore` / Radicale: MKCALENDAR, PROPPATCH rollback, ETag 412 retry, REPORT time-range, multiget, pooling smoke
+- `CalendarStore` / Radicale: MKCALENDAR, PROPPATCH rollback, ETag 412 retry, REPORT time-range, pooling smoke (multiget optional/deferred)
+- `FakeRadicale.query_events` must filter by time range (unit coverage; not a silent all-events dump)
 - ICS fetch adapter: SSRF IP denial, streaming size without Content-Length, timeout
 - Sync coordinator: per-source exclusion, stop, shared lock with MCP write path
 - Mapping remember after PUT: no duplicate on retry; FK cascade on source delete

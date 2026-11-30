@@ -281,18 +281,43 @@ def fit_response_budget(
     *,
     max_bytes: int = MAX_RESPONSE_BYTES,
 ) -> dict[str, Any]:
+    """Trim events until the JSON payload fits, or a single event remains.
+
+    Truncation and next_cursor are only set when items are removed. A single
+    oversized event is kept as-is without inventing a cursor past the end.
+    """
     encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
     if len(encoded) <= max_bytes:
         return body
-    events = body["events"][: max(1, len(body["events"]) // 2)]
+    events = list(body["events"])
+    original = len(events)
+    while len(events) > 1:
+        events = events[: max(1, len(events) // 2)]
+        candidate = {
+            **body,
+            "events": events,
+            "pagination": {
+                **body["pagination"],
+                "count": len(events),
+                "truncated": True,
+                "next_cursor": encode_cursor(start_at + len(events)),
+            },
+        }
+        if len(json.dumps(candidate, ensure_ascii=False).encode("utf-8")) <= max_bytes:
+            return candidate
+    # One event left (or started with one): do not claim truncation or invent cursor.
     return {
         **body,
         "events": events,
         "pagination": {
             **body["pagination"],
             "count": len(events),
-            "truncated": True,
-            "next_cursor": encode_cursor(start_at + len(events)),
+            "truncated": False if len(events) == original else True,
+            "next_cursor": (
+                None
+                if len(events) == original
+                else encode_cursor(start_at + len(events))
+            ),
         },
     }
 
