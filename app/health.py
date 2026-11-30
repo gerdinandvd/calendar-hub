@@ -1,16 +1,19 @@
 """SQLite, Radicale, backup heartbeats, and free disk."""
 
+from __future__ import annotations
+
 import asyncio
 import logging
-import os
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy.engine import Engine
 
-from app.db.session import sqlite_path
-from app.radicale.client import RadicaleClient, RadicaleError
+from app.config import Settings
+from app.domain.errors import CalendarStoreError
+from app.ports.calendar_store import CalendarStore
+from app.ports.system import Clock
 
 logger = logging.getLogger("app")
 
@@ -19,27 +22,33 @@ HEARTBEAT_SECONDS = 60
 LITESTREAM_MAX_AGE = timedelta(minutes=5)
 KOPIA_MAX_AGE = timedelta(hours=8)
 
-RADICALE_ERROR = "Radicale is not reachable."
-LITESTREAM_ERROR = "The Litestream heartbeat is older than 5 minutes."
-KOPIA_ERROR = "The backup is older than 8 hours."
+RADICALE_ERROR = "sentence.radicale"
+LITESTREAM_ERROR = "sentence.litestream"
+KOPIA_ERROR = "sentence.backup"
 
 
 def report(
     engine: Engine,
-    radicale: RadicaleClient,
+    radicale: CalendarStore,
+    settings: Settings,
+    clock: Clock,
     now: datetime | None = None,
 ) -> dict[str, object]:
     """One reading of the health section. HTTP stays 200 when a part is unhealthy."""
 
-    moment = _utc(now)
+    moment = _utc(now if now is not None else clock.now())
     sqlite_status = _sqlite_status(engine)
     radicale_ok = _radicale_ok(radicale)
     litestream_at, litestream_ok = _stamp_status(
-        "HUB_LITESTREAM_HEARTBEAT_PATH",
+        settings.litestream_heartbeat_path,
         moment,
         LITESTREAM_MAX_AGE,
     )
-    kopia_at, kopia_ok = _stamp_status("HUB_KOPIA_STATUS_PATH", moment, KOPIA_MAX_AGE)
+    kopia_at, kopia_ok = _stamp_status(
+        settings.kopia_status_path,
+        moment,
+        KOPIA_MAX_AGE,
+    )
     return {
         "sqlite": sqlite_status,
         "radicale": "ok" if radicale_ok else "error",
@@ -50,15 +59,15 @@ def report(
         "kopia": "ok" if kopia_ok else "error",
         "kopia_at": kopia_at,
         "kopia_error": "" if kopia_ok else KOPIA_ERROR,
-        "disk_free_bytes": _disk_free(),
+        "disk_free_bytes": _disk_free(settings.sqlite_path),
     }
 
 
-def write_heartbeat() -> None:
+def write_heartbeat(settings: Settings) -> None:
     """Copy the Litestream status time into the heartbeat file. Never writes the current time."""
 
-    status_name = os.environ.get("HUB_LITESTREAM_STATUS_PATH", "").strip()
-    beat_name = os.environ.get("HUB_LITESTREAM_HEARTBEAT_PATH", "").strip()
+    status_name = settings.litestream_status_path
+    beat_name = settings.litestream_heartbeat_path
     if not status_name or not beat_name:
         return
     stamp = read_stamp(Path(status_name))
@@ -86,7 +95,13 @@ def read_stamp(path: Path) -> str | None:
 class Heartbeat:
     """Writes the Litestream heartbeat once a minute while the process runs."""
 
-    def __init__(self, interval: float = HEARTBEAT_SECONDS) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        interval: float = HEARTBEAT_SECONDS,
+    ) -> None:
+        self.settings = settings
         self.interval = interval
         self._loop_stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -102,7 +117,7 @@ class Heartbeat:
     async def _loop(self) -> None:
         while not self._loop_stop.is_set():
             try:
-                write_heartbeat()
+                write_heartbeat(self.settings)
             except Exception:
                 logger.error("heartbeat_error")
             try:
@@ -121,20 +136,19 @@ def _sqlite_status(engine: Engine) -> str:
     return "ok"
 
 
-def _radicale_ok(radicale: RadicaleClient) -> bool:
+def _radicale_ok(radicale: CalendarStore) -> bool:
     try:
         return radicale.reachable()
-    except RadicaleError:
+    except CalendarStoreError:
         return False
 
 
 def _stamp_status(
-    env_name: str, now: datetime, limit: timedelta
+    path_name: str, now: datetime, limit: timedelta
 ) -> tuple[str | None, bool]:
-    raw = os.environ.get(env_name, "").strip()
-    if not raw:
+    if not path_name:
         return None, False
-    stamp = read_stamp(Path(raw))
+    stamp = read_stamp(Path(path_name))
     if stamp is None:
         return None, False
     parsed = _parse(stamp)
@@ -143,9 +157,9 @@ def _stamp_status(
     return stamp, True
 
 
-def _disk_free() -> int:
+def _disk_free(sqlite_path: Path) -> int:
     try:
-        return int(shutil.disk_usage(sqlite_path().parent).free)
+        return int(shutil.disk_usage(sqlite_path.parent).free)
     except OSError:
         logger.error("disk_error")
         return 0
@@ -158,9 +172,7 @@ def _parse(stamp: str) -> datetime | None:
         return None
 
 
-def _utc(now: datetime | None) -> datetime:
-    if now is None:
-        return datetime.now(UTC)
+def _utc(now: datetime) -> datetime:
     if now.tzinfo is None:
         return now.replace(tzinfo=UTC)
     return now.astimezone(UTC)

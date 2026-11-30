@@ -40,7 +40,9 @@ def build_rights(*, owner: str, internal: str) -> str:
         "[owner-rw]\n"
         f"user: ^{user}$\n"
         f"collection: ^{user}/(?!ics-).*\n"
-        "permissions: RrWw\n"
+        # Rrw: owner may PROPFIND/PUT/DELETE events, but not MKCALENDAR/DELETE the
+        # collection itself (capital W). Hub internal retains RrWw for lifecycle.
+        "permissions: Rrw\n"
     )
 
 

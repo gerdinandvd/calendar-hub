@@ -8,7 +8,6 @@ from fastapi.templating import Jinja2Templates
 
 from app.health import report as health_report
 from app.i18n import present, translator
-from app.services.sources.sync_ops import list_sync_status
 
 _LANGS = frozenset({"en", "nl"})
 _LANG_COOKIE = "hub_lang"
@@ -18,7 +17,12 @@ templates = Jinja2Templates(directory=_ADMIN)
 
 
 def _health_view(request: Request) -> dict[str, object]:
-    report = health_report(request.app.state.engine, request.app.state.radicale)
+    report = health_report(
+        request.app.state.engine,
+        request.app.state.calendar_store,
+        request.app.state.settings,
+        request.app.state.clock,
+    )
     shown = dict(report)
     for key in ("radicale_error", "litestream_error", "kopia_error"):
         shown[key] = _sentence(request, str(report.get(key) or ""))
@@ -87,11 +91,22 @@ def _sentence(request: Request, text: str) -> str:
 
 
 def _sync_rows(request: Request) -> list[dict]:
+    service = request.app.state.ics_sync_service
     rows = []
-    for source in list_sync_status(request.app.state.engine):
-        row = dict(source)
-        message = row.get("last_error_message") or ""
-        if message:
-            row["last_error_message"] = _sentence(request, message)
-        rows.append(row)
+    for item in service.list_sync_status():
+        message = item.last_error_message or ""
+        rows.append(
+            {
+                "id": item.id,
+                "name": item.name,
+                "kind": item.kind,
+                "status": item.status,
+                "last_success_at": item.last_success_at,
+                "last_error_at": item.last_error_at,
+                "last_error_message": _sentence(request, message) if message else "",
+                "events_seen": item.events_seen,
+                "events_upserted": item.events_upserted,
+                "events_deleted": item.events_deleted,
+            }
+        )
     return rows

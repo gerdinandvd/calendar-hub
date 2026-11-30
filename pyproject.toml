@@ -47,8 +47,12 @@ branch = true
 
 [tool.coverage.report]
 show_missing = true
-# Floor of default-suite baseline (83%) rounded down to nearest 5.
-fail_under = 80
+# Floor of default-suite coverage (90%) rounded down to nearest 5.
+fail_under = 85
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "^\\s*\\.\\.\\.\\s*$",
+]
 
 [tool.ruff]
 target-version = "py312"
@@ -130,36 +134,21 @@ ignore-signatures = true
 
 [tool.importlinter]
 root_package = "app"
+include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Sync importers and Radicale client are independent"
-type = "independence"
-modules = [
-    "app.sync.ics",
-    "app.sync.webhook",
-    "app.radicale.client",
-]
-# Shared writer may call Radicale; importers must not import the client themselves.
-ignore_imports = [
-    "app.sync.apply -> app.radicale.client",
-]
-
-[[tool.importlinter.contracts]]
-name = "UI and API must not import sync, Radicale, db, secrets, or log"
+name = "UI, health HTTP, and MCP must not import adapters or log directly"
 type = "forbidden"
 source_modules = [
     "app.ui",
-    "app.api",
+    "app.health_http",
     "app.mcp",
 ]
 forbidden_modules = [
-    "app.sync",
-    "app.radicale",
-    "app.db",
-    "app.secrets",
+    "app.adapters",
     "app.log",
 ]
-# Presentation reaches lower layers only via services/health; direct imports are banned.
+# Presentation reaches lower layers only via application/health; direct imports are banned.
 allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
@@ -167,8 +156,114 @@ name = "Layered architecture"
 type = "layers"
 layers = [
     "app.main",
-    "app.api | app.ui | app.mcp",
-    "app.services | app.health | app.i18n",
-    "app.sync",
-    "app.radicale | app.db",
+    "app.health_http | app.ui | app.mcp",
+    "app.application | app.health | app.i18n",
+    "app.adapters",
+    "app.ports | app.config",
+    "app.domain",
+]
+
+[[tool.importlinter.contracts]]
+name = "Domain imports nothing from other app packages or frameworks"
+type = "forbidden"
+source_modules = ["app.domain"]
+forbidden_modules = [
+    "app.ports",
+    "app.config",
+    "app.main",
+    "app.health_http",
+    "app.ui",
+    "app.mcp",
+    "app.application",
+    "app.health",
+    "app.i18n",
+    "app.adapters",
+    "app.log",
+    "app.access",
+    "fastapi",
+    "sqlalchemy",
+    "http",
+    "os",
+]
+
+[[tool.importlinter.contracts]]
+name = "Ports may import domain only"
+type = "forbidden"
+source_modules = ["app.ports"]
+forbidden_modules = [
+    "app.config",
+    "app.main",
+    "app.health_http",
+    "app.ui",
+    "app.mcp",
+    "app.application",
+    "app.health",
+    "app.i18n",
+    "app.adapters",
+    "app.log",
+    "app.access",
+    "fastapi",
+    "sqlalchemy",
+]
+
+[[tool.importlinter.contracts]]
+name = "Config imports no other app packages"
+type = "forbidden"
+source_modules = ["app.config"]
+forbidden_modules = [
+    "app.domain",
+    "app.ports",
+    "app.main",
+    "app.health_http",
+    "app.ui",
+    "app.mcp",
+    "app.application",
+    "app.health",
+    "app.i18n",
+    "app.adapters",
+    "app.log",
+    "app.access",
+]
+
+[[tool.importlinter.contracts]]
+name = "Application imports domain, ports, and config only"
+type = "forbidden"
+source_modules = ["app.application"]
+forbidden_modules = [
+    "app.main",
+    "app.health_http",
+    "app.ui",
+    "app.mcp",
+    "app.health",
+    "app.i18n",
+    "app.adapters",
+    "app.log",
+    "app.access",
+    "fastapi",
+    "sqlalchemy",
+    "http",
+    "os",
+]
+# Settings may use os; application must not import os/http/frameworks directly.
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "Health must not read process environment directly"
+type = "forbidden"
+source_modules = ["app.health"]
+forbidden_modules = ["os"]
+# Settings may use os; health must take frozen Settings instead of calling os itself.
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "Adapters must not import presentation or application"
+type = "forbidden"
+source_modules = ["app.adapters"]
+forbidden_modules = [
+    "app.main",
+    "app.health_http",
+    "app.ui",
+    "app.mcp",
+    "app.application",
+    "fastapi",
 ]

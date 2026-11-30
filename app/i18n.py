@@ -15,7 +15,6 @@ EN = {
     "empty.sources": "There is no source yet.",
     "action.add_source": "Add a source",
     "action.add_ics": "Add an external ICS",
-    "action.add_webhook": "Add a webhook",
     "action.edit_source": "Edit source",
     "action.save": "Save",
     "action.edit": "Edit",
@@ -29,7 +28,6 @@ EN = {
     "dialog.delete_source": "Delete source",
     "dialog.delete_body": "This removes the calendar from this hub, including its events. The external feed stays as it is.",
     "kind.private": "In this hub",
-    "kind.webhook": "Webhook",
     "kind.ics": "External ICS",
     "status.idle": "not started",
     "status.running": "running",
@@ -37,8 +35,6 @@ EN = {
     "status.error": "error",
     "status.na": "no sync",
     "color.blue": "blue",
-    "color.green": "green",
-    "color.purple": "purple",
     "color.yellow": "yellow",
     "probe.ok": "ok",
     "probe.error": "error",
@@ -74,11 +70,7 @@ EN = {
     "caldav.android": "On Android, add this account in DAVx⁵. The calendar app then shows the events.",
     "caldav.ios": "On iOS, add a CalDAV account in the calendar app.",
     "caldav.thunderbird": "In Thunderbird, add a calendar on the network and choose CalDAV.",
-    "webhook.endpoint": "Endpoint",
-    "webhook.once": "This secret is shown once. Copy it now.",
-    "webhook.set": "Secret is set.",
-    "webhook.rotate": "Replace secret",
-    "tokens.intro": "Personal access tokens for the agent API and MCP. Plaintext is shown once.",
+    "tokens.intro": "Personal access tokens for MCP. Plaintext is shown once.",
     "tokens.empty": "There is no agent token yet.",
     "tokens.create": "Create token",
     "tokens.revoke": "Revoke",
@@ -108,10 +100,8 @@ EN = {
     "sentence.not_found": "Not found.",
     "sentence.confirm_delete": "Deletion requires confirmation.",
     "sentence.sync_running": "A sync is already running.",
-    "sentence.rotate_webhook": "Only a webhook source can rotate a secret.",
     "sentence.enabled": "The on/off value was not accepted.",
     "sentence.allow_http": "The http choice was not accepted.",
-    "sentence.creatable": "Only a private, webhook, or external ICS source can be created.",
     "sentence.fields_ics": "Those fields are only for an external ICS source.",
     "sentence.sync_unused": "Sync is not used for this source.",
     "sentence.sync_off": "Sync is turned off for this source.",
@@ -120,7 +110,6 @@ EN = {
     "sentence.litestream": "The Litestream heartbeat is older than 5 minutes.",
     "sentence.backup": "The backup is older than 8 hours.",
     "sentence.saved": "Saved.",
-    "sentence.secret_replaced": "The previous secret no longer works.",
     "sentence.event_saved": "The event could not be saved.",
     "sentence.capacity": "This calendar already has 20000 events.",
     "sentence.process_stopped": "The process stopped.",
@@ -128,6 +117,8 @@ EN = {
     "sentence.feed_timeout": "The calendar feed did not respond in time.",
     "sentence.feed_size": "The calendar feed is larger than 20 MB.",
     "sentence.feed_read": "The calendar feed could not be read.",
+    "sentence.empty_scopes": "Choose at least one scope.",
+    "sentence.invalid_scopes": "Choose valid scopes.",
 }
 
 NL = {
@@ -145,7 +136,6 @@ NL = {
     "empty.sources": "Er is nog geen bron.",
     "action.add_source": "Bron toevoegen",
     "action.add_ics": "Externe ICS toevoegen",
-    "action.add_webhook": "Webhook toevoegen",
     "action.edit_source": "Bron wijzigen",
     "action.save": "Opslaan",
     "action.edit": "Wijzigen",
@@ -159,7 +149,6 @@ NL = {
     "dialog.delete_source": "Bron verwijderen",
     "dialog.delete_body": "Dit haalt de kalender uit deze hub, inclusief de afspraken. De externe feed blijft bestaan.",
     "kind.private": "In deze hub",
-    "kind.webhook": "Webhook",
     "kind.ics": "Externe ICS",
     "status.idle": "nog niet gestart",
     "status.running": "bezig",
@@ -167,8 +156,6 @@ NL = {
     "status.error": "fout",
     "status.na": "geen synchronisatie",
     "color.blue": "blauw",
-    "color.green": "groen",
-    "color.purple": "paars",
     "color.yellow": "geel",
     "probe.ok": "in orde",
     "probe.error": "fout",
@@ -204,11 +191,7 @@ NL = {
     "caldav.android": "Op Android voeg je dit account toe in DAVx⁵. De agenda-app toont daarna de afspraken.",
     "caldav.ios": "Op iOS voeg je een CalDAV-account toe in de agenda-app.",
     "caldav.thunderbird": "In Thunderbird voeg je een agenda op het netwerk toe en kies je CalDAV.",
-    "webhook.endpoint": "Eindpunt",
-    "webhook.once": "Dit geheim wordt één keer getoond. Kopieer het nu.",
-    "webhook.set": "Geheim is gezet.",
-    "webhook.rotate": "Geheim vervangen",
-    "tokens.intro": "Persoonlijke toegangstokens voor de agent-API en MCP. De platte tekst wordt één keer getoond.",
+    "tokens.intro": "Persoonlijke toegangstokens voor MCP. De platte tekst wordt één keer getoond.",
     "tokens.empty": "Er is nog geen agent-token.",
     "tokens.create": "Token maken",
     "tokens.revoke": "Intrekken",
@@ -238,10 +221,8 @@ NL = {
     "sentence.not_found": "Niet gevonden.",
     "sentence.confirm_delete": "Verwijderen vereist bevestiging.",
     "sentence.sync_running": "Er loopt al een synchronisatie.",
-    "sentence.rotate_webhook": "Alleen een webhookbron kan een geheim roteren.",
     "sentence.enabled": "De aan/uit-waarde is niet geaccepteerd.",
     "sentence.allow_http": "De keuze voor http is niet geaccepteerd.",
-    "sentence.creatable": "Alleen een privé-, webhook- of externe ICS-bron kan worden aangemaakt.",
     "sentence.fields_ics": "Die velden zijn alleen voor een externe ICS-bron.",
     "sentence.sync_unused": "Deze bron wordt niet gesynchroniseerd.",
     "sentence.sync_off": "Synchronisatie staat uit voor deze bron.",
@@ -250,7 +231,6 @@ NL = {
     "sentence.litestream": "De Litestream-hartslag is ouder dan 5 minuten.",
     "sentence.backup": "De backup is ouder dan 8 uur.",
     "sentence.saved": "Opgeslagen.",
-    "sentence.secret_replaced": "Het vorige geheim werkt niet meer.",
     "sentence.event_saved": "De afspraak kon niet worden opgeslagen.",
     "sentence.capacity": "Deze kalender heeft al 20000 afspraken.",
     "sentence.process_stopped": "Het proces is gestopt.",
@@ -258,6 +238,8 @@ NL = {
     "sentence.feed_timeout": "De kalenderfeed antwoordde niet op tijd.",
     "sentence.feed_size": "De kalenderfeed is groter dan 20 MB.",
     "sentence.feed_read": "De kalenderfeed kon niet worden gelezen.",
+    "sentence.empty_scopes": "Kies minstens één scope.",
+    "sentence.invalid_scopes": "Kies geldige scopes.",
 }
 
 
@@ -298,15 +280,6 @@ def _keys(value: str) -> list[str] | None:
     if all(part in EN for part in parts):
         return parts
     return None
-
-
-def english(value: str) -> str:
-    """Render catalog keys as the English sentence. Other text stays as given."""
-
-    keys = _keys(value)
-    if keys is None:
-        return value
-    return " ".join(EN[key] for key in keys)
 
 
 def present(lang: str, value: str) -> str:

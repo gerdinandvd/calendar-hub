@@ -1,27 +1,35 @@
 # Routes for the hub. The site address and TLS mode are added at start
 # from HUB_CADDY_SITES and HUB_TLS.
 (hub) {
-	@internal_account {
-		path /radicale /radicale/*
-		header Authorization "Basic {$HUB_INTERNAL_BASIC}"
+	header {
+		X-Frame-Options "DENY"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "same-origin"
+		?Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		-Server
+		defer
 	}
-	handle @internal_account {
-		respond 401
+
+	@open path /mcp /mcp/*
+	handle @open {
+		# MCP stays bearer-auth only; do not inject the hub proxy secret.
+		reverse_proxy hub:8000
 	}
 
 	handle /radicale {
+		basic_auth {
+			{$HUB_USER} {$HUB_PASSWORD_HASH}
+		}
 		redir * /radicale/ 308
 	}
 
 	handle_path /radicale/* {
+		basic_auth {
+			{$HUB_USER} {$HUB_PASSWORD_HASH}
+		}
 		reverse_proxy radicale:5232 {
 			header_up X-Script-Name /radicale
 		}
-	}
-
-	@open path /api/webhooks /api/webhooks/* /api/agent /api/agent/* /mcp /mcp/*
-	handle @open {
-		reverse_proxy hub:8000
 	}
 
 	handle {
@@ -30,6 +38,7 @@
 		}
 		reverse_proxy hub:8000 {
 			header_up -Authorization
+			header_up X-Hub-Proxy-Secret {$HUB_PROXY_SECRET}
 		}
 	}
 }
