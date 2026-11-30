@@ -46,9 +46,3 @@ def test_missing_or_invalid_key_raises() -> None:
     for bad_key in ("", "   ", "%%%not-b64%%%", short_key):
         with pytest.raises(SecretKeyError):
             AesGcmCipher(bad_key)
-
-
-def test_equal_is_constant_time_compare() -> None:
-    cipher = AesGcmCipher(SECRET)
-    assert cipher.equal("abc", "abc") is True
-    assert cipher.equal("abc", "abd") is False

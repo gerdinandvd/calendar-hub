@@ -1,4 +1,4 @@
-"""Layer-2 tests for Radicale CalendarStore: collections, ETag retries, REPORT, multiget, pool."""
+"""Layer-2 tests for Radicale CalendarStore: collections, ETag retries, REPORT, pool."""
 
 from __future__ import annotations
 
@@ -229,34 +229,19 @@ class _ReportHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or "0")
         body = self.rfile.read(length) if length else b""
         self.calls.append((self.command, self.path, body, self.headers.get("Depth")))
-        if b"calendar-multiget" in body:
-            payload = (
-                b"<?xml version='1.0' encoding='utf-8'?>"
-                b"<D:multistatus xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:caldav'>"
-                b"<D:response><D:href>/owner/one/a.ics</D:href>"
-                b"<D:propstat><D:prop><C:calendar-data>"
-                b"BEGIN:VCALENDAR\r\nEND:VCALENDAR"
-                b"</C:calendar-data></D:prop></D:propstat></D:response>"
-                b"<D:response><D:href>/owner/one/b.ics</D:href>"
-                b"<D:propstat><D:prop><C:calendar-data>"
-                b"BEGIN:VCALENDAR\r\nVEVENT\r\nEND:VCALENDAR"
-                b"</C:calendar-data></D:prop></D:propstat></D:response>"
-                b"</D:multistatus>"
-            )
-        else:
-            payload = (
-                b"<?xml version='1.0' encoding='utf-8'?>"
-                b"<D:multistatus xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:caldav'>"
-                b"<D:response><D:href>/owner/one/a.ics</D:href>"
-                b"<D:propstat><D:prop><C:calendar-data>"
-                b"BEGIN:VCALENDAR&#13;\nSUMMARY:R&amp;D &lt;team&gt;&#13;\nEND:VCALENDAR"
-                b"</C:calendar-data></D:prop></D:propstat></D:response>"
-                b"<D:response><D:href>/owner/one/b.ics</D:href>"
-                b"<D:propstat><D:prop><C:calendar-data>"
-                b"<![CDATA[BEGIN:VCALENDAR\r\nSUMMARY:A&B\r\nEND:VCALENDAR]]>"
-                b"</C:calendar-data></D:prop></D:propstat></D:response>"
-                b"</D:multistatus>"
-            )
+        payload = (
+            b"<?xml version='1.0' encoding='utf-8'?>"
+            b"<D:multistatus xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:caldav'>"
+            b"<D:response><D:href>/owner/one/a.ics</D:href>"
+            b"<D:propstat><D:prop><C:calendar-data>"
+            b"BEGIN:VCALENDAR&#13;\nSUMMARY:R&amp;D &lt;team&gt;&#13;\nEND:VCALENDAR"
+            b"</C:calendar-data></D:prop></D:propstat></D:response>"
+            b"<D:response><D:href>/owner/one/b.ics</D:href>"
+            b"<D:propstat><D:prop><C:calendar-data>"
+            b"<![CDATA[BEGIN:VCALENDAR\r\nSUMMARY:A&B\r\nEND:VCALENDAR]]>"
+            b"</C:calendar-data></D:prop></D:propstat></D:response>"
+            b"</D:multistatus>"
+        )
         self.send_response(207)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
@@ -266,7 +251,7 @@ class _ReportHandler(BaseHTTPRequestHandler):
         return
 
 
-def test_query_and_multiget_events_with_time_range_and_unescaping() -> None:
+def test_query_events_with_time_range_and_unescaping() -> None:
     _ReportHandler.calls = []
     server, base = _start_server(_ReportHandler)
     store = RadicaleCalendarStore(base, "hub", "secret", pool_size=2)
@@ -284,13 +269,6 @@ def test_query_and_multiget_events_with_time_range_and_unescaping() -> None:
         assert b"calendar-query" in body
         assert b'start="20260101T000000Z"' in body
         assert b'end="20260201T000000Z"' in body
-
-        assert store.multiget_events("/owner/one/", []) == []
-        got = store.multiget_events(
-            "/owner/one/", ["/owner/one/a.ics", "/owner/one/b.ics"]
-        )
-        assert [href for href, _ in got] == ["/owner/one/a.ics", "/owner/one/b.ics"]
-        assert b"calendar-multiget" in _ReportHandler.calls[1][2]
     finally:
         store.close()
         _stop_server(server)
@@ -357,8 +335,6 @@ def test_failed_report_and_unreachable_service_errors(caplog) -> None:
     try:
         with pytest.raises(CalendarStoreError):
             store.query_events("/owner/one/")
-        with pytest.raises(CalendarStoreError):
-            store.multiget_events("/owner/one/", ["/owner/one/a.ics"])
     finally:
         store.close()
         _stop_server(server)

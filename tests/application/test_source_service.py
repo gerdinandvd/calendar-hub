@@ -25,7 +25,7 @@ from app.domain.errors import (
     SyncBusyError,
     ValidationError,
 )
-from app.domain.types import SyncStatus
+from app.domain.types import EventMappingRecord, SyncStatus
 
 
 @dataclass
@@ -74,9 +74,10 @@ def _service(
     fake = store or FakeRadicale()
     audit = FakeAudit()
     clock = FakeClock()
-    coordinator = InProcessSyncCoordinator(engine=engine, clock=clock, audit=audit)
+    uow = SqliteUnitOfWork(engine)
+    coordinator = InProcessSyncCoordinator(uow=uow, clock=clock, audit=audit)
     service = SourceService(
-        uow=SqliteUnitOfWork(engine),
+        uow=uow,
         calendar_store=fake,
         clock=clock,
         audit=audit,
@@ -90,7 +91,6 @@ def test_create_list_get_private_source(db_engine: Engine) -> None:
     service, fake, audit, _coord = _service(db_engine)
     created = service.create_private(name="Home", enabled=False)
     assert created.kind == "private"
-    assert created.kind_label == "Private"
     assert created.color == "#1a73e8"
     assert created.color_name == "blue"
     assert created.enabled == 0
@@ -147,7 +147,18 @@ def test_set_enabled_and_confirm_delete_cascades(db_engine: Engine) -> None:
 
     with service._uow.begin() as tx:
         tx.secrets.set_ics_authorization(created.id, "cipher")
-        tx.mappings.remember(created.id, "ext", "uid", "v1", "2026-01-01T00:00:00Z")
+        tx.mappings.remember_batch(
+            [
+                EventMappingRecord(
+                    id="map-del",
+                    source_id=created.id,
+                    external_id="ext",
+                    ical_uid="uid",
+                    external_version="v1",
+                    last_synced_at="2026-01-01T00:00:00Z",
+                )
+            ]
+        )
 
     service.delete_source(created.id, confirm=True)
     assert ("delete", created.collection_path) in fake.calls
@@ -225,9 +236,10 @@ def test_ics_source_lifecycle_create_update_toggle_and_delete(
     fake = FakeRadicale()
     audit = FakeAudit()
     clock = FakeClock()
-    coordinator = InProcessSyncCoordinator(engine=db_engine, clock=clock, audit=audit)
+    uow = SqliteUnitOfWork(db_engine)
+    coordinator = InProcessSyncCoordinator(uow=uow, clock=clock, audit=audit)
     service = SourceService(
-        uow=SqliteUnitOfWork(db_engine),
+        uow=uow,
         calendar_store=fake,
         clock=clock,
         audit=audit,
@@ -294,7 +306,9 @@ def test_ics_source_lifecycle_create_update_toggle_and_delete(
         clock=FakeClock(),
         audit=FakeAudit(),
         settings=_settings(secret_key=""),
-        coordinator=InProcessSyncCoordinator(engine=db_engine, clock=FakeClock()),
+        coordinator=InProcessSyncCoordinator(
+            uow=SqliteUnitOfWork(db_engine), clock=FakeClock()
+        ),
     )
     with pytest.raises(SecretKeyError):
         no_cipher.create_ics(

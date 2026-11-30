@@ -7,13 +7,9 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from datetime import UTC, datetime
+from dataclasses import replace
 from typing import Protocol
 
-from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Session
-
-from app.adapters.sqlite.models import SyncStateRow
 from app.domain.errors import (
     CalendarStoreError,
     CapacityError,
@@ -22,8 +18,9 @@ from app.domain.errors import (
     SyncBusyError,
     SyncStoppedError,
 )
-from app.domain.types import ImportResult, RunStats
+from app.domain.types import ImportResult, RunStats, SyncStatus
 from app.log import log_mutation
+from app.ports.repositories import UnitOfWork
 from app.ports.system import AuditLogger, Clock
 
 SHUTDOWN_SECONDS = 30
@@ -50,11 +47,11 @@ class InProcessSyncCoordinator:
     def __init__(
         self,
         *,
-        engine: Engine | None = None,
+        uow: UnitOfWork | None = None,
         clock: Clock | None = None,
         audit: AuditLogger | None = None,
     ) -> None:
-        self._engine = engine
+        self._uow = uow
         self._clock = clock
         self._audit = audit
         self._guard = threading.Lock()
@@ -62,9 +59,6 @@ class InProcessSyncCoordinator:
         self._inflight: dict[str, threading.Thread] = {}
         self._stop = threading.Event()
         self._final = threading.Lock()
-
-    def bind_engine(self, engine: Engine) -> None:
-        self._engine = engine
 
     def acquire(
         self, source_id: str, *, wait: bool = True
@@ -95,55 +89,12 @@ class InProcessSyncCoordinator:
         try:
             if prepare is not None:
                 prepare()
-            if self._engine is not None:
+            if self._uow is not None:
                 self._mark_running(source_id, self._now())
             self._spawn(lock, source_id, actor, work)
         except Exception:
             lock.release()
             raise
-
-    def run(
-        self,
-        source_id: str,
-        *,
-        actor: str,
-        work: Callable[[], ImportResult | RunStats],
-        wait: bool = True,
-    ) -> RunStats:
-        lock = self._slot(source_id)
-        if not lock.acquire(blocking=wait):
-            raise SyncBusyError()
-        run_id = str(uuid.uuid4())
-        started = self._now()
-        try:
-            if self._engine is not None:
-                self._mark_running(source_id, started)
-            try:
-                outcome = work()
-                stats, cursor, save_cursor = _unpack(outcome)
-                if self._stop.is_set():
-                    raise SyncStoppedError(PROCESS_STOPPED, stats=stats)
-                if self._engine is not None:
-                    self._mark_ok(
-                        source_id, stats, cursor=cursor, save_cursor=save_cursor
-                    )
-            except SyncStoppedError as exc:
-                stats = _stats_from(exc)
-                if self._engine is not None:
-                    self._mark_error(source_id, PROCESS_STOPPED)
-                self._log(actor, source_id, run_id, started, "error", stats)
-                raise
-            except Exception as exc:
-                message = _message_for(exc)
-                stats = _stats_from(exc)
-                if self._engine is not None:
-                    self._mark_error(source_id, message)
-                self._log(actor, source_id, run_id, started, "error", stats)
-                raise
-            self._log(actor, source_id, run_id, started, "ok", stats)
-            return stats
-        finally:
-            lock.release()
 
     def is_stopping(self) -> bool:
         return self._stop.is_set()
@@ -161,7 +112,7 @@ class InProcessSyncCoordinator:
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 thread.join(remaining)
-        if self._engine is None:
+        if self._uow is None:
             return
         with self._final:
             with self._guard:
@@ -174,13 +125,13 @@ class InProcessSyncCoordinator:
                 self._mark_error(source_id, PROCESS_STOPPED)
 
     def wait_for(self, source_id: str, timeout: float = 5) -> str:
-        if self._engine is None:
-            raise RuntimeError("coordinator engine is not bound")
+        if self._uow is None:
+            raise RuntimeError("coordinator unit of work is not bound")
         deadline = time.monotonic() + timeout
         while True:
-            with Session(self._engine) as session:
-                state = session.get(SyncStateRow, source_id)
-                status = "" if state is None else state.status
+            with self._uow.begin() as tx:
+                state = tx.sync_states.get(source_id)
+                status = "" if state is None else state.status.value
             if status != "running":
                 return status
             if time.monotonic() >= deadline:
@@ -229,10 +180,10 @@ class InProcessSyncCoordinator:
                 stats, cursor, save_cursor = _unpack(result)
                 with self._final:
                     if self._stop.is_set():
-                        if self._engine is not None:
+                        if self._uow is not None:
                             self._mark_error(source_id, PROCESS_STOPPED)
                     else:
-                        if self._engine is not None:
+                        if self._uow is not None:
                             self._mark_ok(
                                 source_id,
                                 stats,
@@ -244,7 +195,7 @@ class InProcessSyncCoordinator:
                 stats = _stats_from(exc, stats)
                 message = PROCESS_STOPPED if self._stop.is_set() else _message_for(exc)
                 with self._final:
-                    if self._engine is not None:
+                    if self._uow is not None:
                         self._mark_error(source_id, message)
             self._log(actor, source_id, run_id, started, outcome, stats)
         finally:
@@ -260,15 +211,16 @@ class InProcessSyncCoordinator:
             return lock
 
     def _mark_running(self, source_id: str, started: str) -> None:
-        assert self._engine is not None
-        with Session(self._engine) as session, session.begin():
-            state = session.get(SyncStateRow, source_id)
-            if state is None or state.status == "na":
+        assert self._uow is not None
+        with self._uow.begin() as tx:
+            state = tx.sync_states.get(source_id)
+            if state is None or state.status is SyncStatus.NA:
                 error = SyncStoppedError(PROCESS_STOPPED)
                 error.message = "sentence.sync_unused"  # type: ignore[attr-defined]
                 raise error
-            state.status = "running"
-            state.last_started_at = started
+            tx.sync_states.save(
+                replace(state, status=SyncStatus.RUNNING, last_started_at=started)
+            )
 
     def _mark_ok(
         self,
@@ -278,29 +230,38 @@ class InProcessSyncCoordinator:
         cursor: str | None = None,
         save_cursor: bool = False,
     ) -> None:
-        assert self._engine is not None
-        with Session(self._engine) as session, session.begin():
-            state = session.get(SyncStateRow, source_id)
-            if state is None or state.status == "na":
+        assert self._uow is not None
+        with self._uow.begin() as tx:
+            state = tx.sync_states.get(source_id)
+            if state is None or state.status is SyncStatus.NA:
                 return
+            updated = replace(
+                state,
+                status=SyncStatus.OK,
+                last_success_at=self._now(),
+                last_error_message=None,
+                events_seen=stats.seen,
+                events_upserted=stats.upserted,
+                events_deleted=stats.deleted,
+            )
             if save_cursor:
-                state.cursor = cursor
-            state.status = "ok"
-            state.last_success_at = self._now()
-            state.last_error_message = None
-            state.events_seen = stats.seen
-            state.events_upserted = stats.upserted
-            state.events_deleted = stats.deleted
+                updated = replace(updated, cursor=cursor)
+            tx.sync_states.save(updated)
 
     def _mark_error(self, source_id: str, message: str) -> None:
-        assert self._engine is not None
-        with Session(self._engine) as session, session.begin():
-            state = session.get(SyncStateRow, source_id)
-            if state is None or state.status == "na":
+        assert self._uow is not None
+        with self._uow.begin() as tx:
+            state = tx.sync_states.get(source_id)
+            if state is None or state.status is SyncStatus.NA:
                 return
-            state.status = "error"
-            state.last_error_at = self._now()
-            state.last_error_message = message
+            tx.sync_states.save(
+                replace(
+                    state,
+                    status=SyncStatus.ERROR,
+                    last_error_at=self._now(),
+                    last_error_message=message,
+                )
+            )
 
     def _log(
         self,
@@ -324,6 +285,8 @@ class InProcessSyncCoordinator:
     def _now(self) -> str:
         if self._clock is not None:
             return self._clock.utc_stamp()
+        from datetime import UTC, datetime
+
         return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 

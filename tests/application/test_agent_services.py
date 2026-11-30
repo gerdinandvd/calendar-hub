@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from sqlalchemy import select
@@ -139,14 +139,14 @@ def _harness(
     store = FakeRadicale()
     clock = _FakeClock()
     audit = _RecordingAudit()
-    coordinator = InProcessSyncCoordinator(engine=engine, clock=clock, audit=audit)
+    coordinator = InProcessSyncCoordinator(uow=uow, clock=clock, audit=audit)
     token_rates = InMemoryRateLimiter(limit=token_limit, window=60.0)
     failed_rates = InMemoryRateLimiter(limit=failed_limit, window=60.0)
     confirms = InMemoryConfirmStore(ttl=confirm_ttl, clock=clock, monotonic=monotonic)
     settings = _settings(db_path)
-    tokens = TokenService(uow=cast(Any, uow), clock=clock, audit=audit)
+    tokens = TokenService(uow=uow, clock=clock, audit=audit)
     agent = AgentService(
-        uow=cast(Any, uow),
+        uow=uow,
         calendar_store=store,
         coordinator=coordinator,
         clock=clock,

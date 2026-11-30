@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
-from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Protocol
 
 import app.domain.ics_sync as ics_domain
 from app.application.ics_sync_apply import apply_deletes, apply_feed_meta, write_upserts
@@ -29,7 +27,6 @@ from app.domain.ics_sync import (
     plan_snapshot,
     select_due_source_ids,
 )
-from app.domain.sources import KIND_STYLES, STATUS_LABELS, KindStyle
 from app.domain.types import (
     ImportResult,
     NotModified,
@@ -41,13 +38,7 @@ from app.domain.types import (
 )
 from app.ports.calendar_store import CalendarStore
 from app.ports.feed import FeedFetcher
-from app.ports.repositories import (
-    MappingRepository,
-    SecretStore,
-    SourceRepository,
-    SyncStateRepository,
-    TokenRepository,
-)
+from app.ports.repositories import UnitOfWork
 from app.ports.sync import SyncCoordinator
 from app.ports.system import AuditLogger, Cipher, Clock
 
@@ -55,26 +46,12 @@ from app.ports.system import AuditLogger, Cipher, Clock
 _PROCESS_STOPPED = "sentence.process_stopped"
 
 
-class _Transaction(Protocol):
-    sources: SourceRepository
-    mappings: MappingRepository
-    sync_states: SyncStateRepository
-    tokens: TokenRepository
-    secrets: SecretStore
-
-
-class _UnitOfWorkGateway(Protocol):
-    def begin(self) -> AbstractContextManager[_Transaction]: ...
-
-
 @dataclass(frozen=True)
 class SyncStatusView:
     id: str
     name: str
     kind: str
-    kind_label: str
     status: str
-    status_label: str
     last_success_at: str | None
     last_error_at: str | None
     last_error_message: str | None
@@ -88,7 +65,7 @@ class IcsSyncService:
 
     def __init__(
         self,
-        uow: _UnitOfWorkGateway,
+        uow: UnitOfWork,
         calendar_store: CalendarStore,
         feed_fetcher: FeedFetcher,
         coordinator: SyncCoordinator,
@@ -333,10 +310,6 @@ class IcsSyncService:
     def _status_view(
         self, row: SourceRecord, state: SyncStateRecord | None
     ) -> SyncStatusView:
-        style = KIND_STYLES.get(
-            row.kind.value,
-            KindStyle(row.color, row.color, row.kind.value),
-        )
         if row.kind is SourceKind.PRIVATE:
             status = SyncStatus.NA.value
             private = True
@@ -347,9 +320,7 @@ class IcsSyncService:
             id=row.id,
             name=row.name,
             kind=row.kind.value,
-            kind_label=style.label,
             status=status,
-            status_label=STATUS_LABELS.get(status, status),
             last_success_at=None if private or state is None else state.last_success_at,
             last_error_at=None if private or state is None else state.last_error_at,
             last_error_message=(

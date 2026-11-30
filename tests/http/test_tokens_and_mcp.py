@@ -110,6 +110,7 @@ def test_tokens_ui_validation_errors(hub_client) -> None:
         headers={"HX-Request": "true"},
     )
     assert bad_name.status_code == 200
+    assert "Enter a name." in bad_name.text
     assert "cache-control" not in bad_name.headers
 
     bad_scope = client.post(
@@ -118,12 +119,25 @@ def test_tokens_ui_validation_errors(hub_client) -> None:
         headers={"HX-Request": "true"},
     )
     assert bad_scope.status_code == 200
+    assert "Choose at least one scope." in bad_scope.text
+
+    client.cookies.set("hub_lang", "nl")
+    bad_scope_nl = client.post(
+        "/tokens",
+        data={"name": "NoScopes"},
+        headers={"HX-Request": "true"},
+    )
+    assert bad_scope_nl.status_code == 200
+    assert "Kies minstens één scope." in bad_scope_nl.text
 
     missing_revoke = client.post(
         "/tokens/does-not-exist/revoke",
         headers={"HX-Request": "true"},
     )
     assert missing_revoke.status_code == 200
+    assert (
+        "Not found." in missing_revoke.text or "Niet gevonden." in missing_revoke.text
+    )
 
 
 def test_mcp_requires_bearer_and_exposes_expected_tools(hub_client) -> None:

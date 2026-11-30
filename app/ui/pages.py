@@ -3,7 +3,7 @@
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 
-from app.domain.errors import DomainError, NotFoundError
+from app.domain.errors import DomainError, NotFoundError, ValidationError
 from app.ui.render import (
     _ADMIN,
     _health_view,
@@ -306,7 +306,7 @@ async def tokens_create(request: Request) -> HTMLResponse:
     except DomainError as exc:
         return _tokens_response(
             request,
-            error=_sentence(request, str(exc)),
+            error=_token_error(request, exc),
             plaintext="",
             draft_name=name,
             draft_scopes=scopes or ["calendars:read"],
@@ -329,7 +329,7 @@ def tokens_revoke(request: Request, token_id: str) -> HTMLResponse:
     try:
         _token_service(request).revoke_token(token_id)
     except DomainError as exc:
-        error = _sentence(request, str(exc))
+        error = _token_error(request, exc)
     return _tokens_response(
         request,
         error=error,
@@ -337,6 +337,14 @@ def tokens_revoke(request: Request, token_id: str) -> HTMLResponse:
         draft_name="",
         draft_scopes=["calendars:read"],
     )
+
+
+def _token_error(request: Request, exc: DomainError) -> str:
+    if isinstance(exc, ValidationError):
+        return _sentence(request, domain_to_failure(exc).detail)
+    if isinstance(exc, NotFoundError):
+        return _sentence(request, "sentence.not_found")
+    return _sentence(request, str(exc))
 
 
 def _tokens_context(

@@ -1,6 +1,6 @@
 """Layer-2 i18n catalog and sentence rendering checks."""
 
-from app.i18n import EN, english, present
+from app.i18n import EN, present
 
 _CODES = (
     "sentence.event_saved",
@@ -13,6 +13,8 @@ _CODES = (
     "sentence.not_found",
     "sentence.sync_unused",
     "sentence.sync_off",
+    "sentence.empty_scopes",
+    "sentence.invalid_scopes",
 )
 
 
@@ -20,17 +22,6 @@ def test_sync_codes_are_catalog_keys() -> None:
     for code in _CODES:
         assert code in EN
         assert code.startswith("sentence.")
-
-
-def test_english_renders_keys_and_leaves_unknown_text() -> None:
-    assert english("sentence.enter_name") == "Enter a name."
-    assert english("sentence.enter_name sentence.timezone") == (
-        "Enter a name. Enter a valid time zone."
-    )
-    assert english("The owner account is not configured.") == (
-        "The owner account is not configured."
-    )
-    assert english("") == ""
 
 
 def test_present_translates_keys_legacy_sentences_and_unknown_text() -> None:
@@ -47,5 +38,6 @@ def test_present_translates_keys_legacy_sentences_and_unknown_text() -> None:
         == "De afspraak kon niet worden opgeslagen."
     )
     assert present("nl", "Radicale is not reachable.") == "Radicale is niet bereikbaar."
+    assert present("nl", "sentence.empty_scopes") == "Kies minstens één scope."
     assert present("nl", "A custom operator note.") == "A custom operator note."
     assert present("en", "") == ""

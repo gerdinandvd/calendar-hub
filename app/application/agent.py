@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import uuid
-from contextlib import AbstractContextManager
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any
 
 import app.domain.ics_sync as ics_domain
 from app.config import Settings
@@ -58,18 +57,9 @@ from app.domain.types import (
     VerifiedToken,
 )
 from app.ports.calendar_store import CalendarStore
-from app.ports.repositories import SourceRepository, TokenRepository
+from app.ports.repositories import UnitOfWork
 from app.ports.sync import SyncCoordinator
 from app.ports.system import AuditLogger, Clock, ConfirmStorePort, RateLimiterPort
-
-
-class _AgentTransaction(Protocol):
-    sources: SourceRepository
-    tokens: TokenRepository
-
-
-class _AgentUnitOfWork(Protocol):
-    def begin(self) -> AbstractContextManager[_AgentTransaction]: ...
 
 
 class AgentService:
@@ -78,7 +68,7 @@ class AgentService:
     def __init__(
         self,
         *,
-        uow: _AgentUnitOfWork,
+        uow: UnitOfWork,
         calendar_store: CalendarStore,
         coordinator: SyncCoordinator,
         clock: Clock,

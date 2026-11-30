@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any, cast
+from typing import Any
 
 from fastapi import FastAPI
 
@@ -18,16 +18,17 @@ from app.adapters.system import (
     StructuredAuditLogger,
     SystemClock,
 )
-from app.api.routers.health import router as health_router
 from app.application.agent import AgentService
 from app.application.ics_sync import IcsSyncService
 from app.application.sources import SourceService
 from app.application.tokens import TokenService
 from app.config import Settings
 from app.health import Heartbeat
+from app.health_http import router as health_router
 from app.log import configure_logging
 from app.mcp.auth import AgentBearerMiddleware
 from app.mcp.runtime import bind as bind_mcp
+from app.mcp.runtime import clear as clear_mcp
 from app.mcp.server import build_mcp_app
 from app.mcp.server import mcp as mcp_server
 from app.ports.calendar_store import CalendarStore
@@ -54,14 +55,10 @@ class _McpMount:
         await self.app(scope, receive, send)
 
 
-_mcp_mount = _McpMount()
-
-
 def bind_calendar_store(app: FastAPI, store: CalendarStore) -> None:
     """Keep calendar store and services pointing at the same store."""
 
     app.state.calendar_store = store
-    app.state.radicale = store
     service = getattr(app.state, "source_service", None)
     if service is not None:
         service.rebind_store(store)
@@ -106,11 +103,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         password=settings.radicale_internal_password,
     )
     app.state.calendar_store = calendar_store
-    app.state.radicale = calendar_store
-    coordinator = InProcessSyncCoordinator(engine=engine, clock=clock, audit=audit)
+    coordinator = InProcessSyncCoordinator(uow=uow, clock=clock, audit=audit)
     app.state.coordinator = coordinator
     app.state.source_service = SourceService(
-        uow=cast(Any, uow),
+        uow=uow,
         calendar_store=calendar_store,
         clock=clock,
         audit=audit,
@@ -119,7 +115,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         cipher=cipher,
     )
     app.state.ics_sync_service = IcsSyncService(
-        uow=cast(Any, uow),
+        uow=uow,
         calendar_store=calendar_store,
         feed_fetcher=feed_fetcher,
         coordinator=coordinator,
@@ -130,6 +126,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     heartbeat = None
     scheduler = None
+    mcp_mount: _McpMount = app.state.mcp_mount
     try:
         with engine.connect() as connection:
             connection.exec_driver_sql("SELECT 1")
@@ -138,12 +135,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.failed_auth_rates = InMemoryRateLimiter(limit=20, window=60.0)
         app.state.agent_confirms = InMemoryConfirmStore(clock=clock)
         app.state.token_service = TokenService(
-            uow=cast(Any, uow),
+            uow=uow,
             clock=clock,
             audit=audit,
         )
         app.state.agent_service = AgentService(
-            uow=cast(Any, uow),
+            uow=uow,
             calendar_store=calendar_store,
             coordinator=coordinator,
             clock=clock,
@@ -155,14 +152,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         bind_mcp(app.state.agent_service)
         mcp_asgi = build_mcp_app()
-        _mcp_mount.app = AgentBearerMiddleware(
+        mcp_mount.app = AgentBearerMiddleware(
             mcp_asgi,
             agent_service=app.state.agent_service,
             trusted_proxies=settings.trusted_proxies,
         )
         coordinator.arm()
         app.state.ics_sync_service.reset_stuck_running()
-        heartbeat = Heartbeat()
+        heartbeat = Heartbeat(settings)
         app.state.heartbeat = heartbeat
         heartbeat.start()
         scheduler = Scheduler(
@@ -174,7 +171,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with mcp_server.session_manager.run():
             yield
     finally:
-        _mcp_mount.app = None
+        mcp_mount.app = None
+        clear_mcp()
         if heartbeat is not None:
             await heartbeat.shutdown()
         if scheduler is not None:
@@ -188,10 +186,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     configure_logging()
     application = FastAPI(lifespan=lifespan)
     application.state.settings = settings or Settings.from_env()
+    mcp_mount = _McpMount()
+    application.state.mcp_mount = mcp_mount
     install_access(application)
     application.include_router(health_router)
     application.include_router(pages_router)
-    application.mount("/mcp", _mcp_mount)
+    application.mount("/mcp", mcp_mount)
     return application
 
 

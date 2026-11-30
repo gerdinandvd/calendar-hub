@@ -27,6 +27,14 @@ from app.domain.types import (
     SyncStateRecord,
     SyncStatus,
 )
+from app.ports.repositories import (
+    MappingRepository,
+    SecretStore,
+    SourceRepository,
+    SyncStateRepository,
+    TokenRepository,
+    Transaction,
+)
 
 _KNOWN_KINDS = frozenset(item.value for item in SourceKind)
 
@@ -221,73 +229,11 @@ class SqliteMappingRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
 
-    def get_by_external(
-        self, source_id: str, external_id: str
-    ) -> EventMappingRecord | None:
-        row = self._session.scalar(
-            select(EventMappingRow).where(
-                EventMappingRow.source_id == source_id,
-                EventMappingRow.external_id == external_id,
-            )
-        )
-        return None if row is None else _mapping_record(row)
-
-    def list_live(self, source_id: str) -> list[EventMappingRecord]:
-        rows = self._session.scalars(
-            select(EventMappingRow).where(
-                EventMappingRow.source_id == source_id,
-                EventMappingRow.deleted_at.is_(None),
-            )
-        ).all()
-        return [_mapping_record(row) for row in rows]
-
     def list_for_source(self, source_id: str) -> list[EventMappingRecord]:
         rows = self._session.scalars(
             select(EventMappingRow).where(EventMappingRow.source_id == source_id)
         ).all()
         return [_mapping_record(row) for row in rows]
-
-    def remember(
-        self,
-        source_id: str,
-        external_id: str,
-        ical_uid: str,
-        version: str,
-        when: str,
-        *,
-        mapping_id: str | None = None,
-    ) -> str:
-        row = self._session.scalar(
-            select(EventMappingRow).where(
-                EventMappingRow.source_id == source_id,
-                EventMappingRow.external_id == external_id,
-            )
-        )
-        if row is None:
-            mid = mapping_id or str(uuid.uuid4())
-            self._session.add(
-                EventMappingRow(
-                    id=mid,
-                    source_id=source_id,
-                    external_id=external_id,
-                    ical_uid=ical_uid,
-                    external_version=version,
-                    last_synced_at=when,
-                    deleted_at=None,
-                )
-            )
-            return mid
-        row.ical_uid = ical_uid
-        row.external_version = version
-        row.last_synced_at = when
-        row.deleted_at = None
-        return row.id
-
-    def remember_delete(self, mapping_id: str, when: str) -> None:
-        row = self._session.get(EventMappingRow, mapping_id)
-        if row is not None:
-            row.deleted_at = when
-            row.last_synced_at = when
 
     def remember_delete_batch(self, mapping_ids: list[str], when: str) -> None:
         if not mapping_ids:
@@ -430,22 +376,21 @@ class SqliteSecretStore:
             self._session.delete(row)
 
 
-class _SqliteTransaction:
+class SqliteTransaction:
     """One transactional boundary with its own session."""
 
+    sources: SourceRepository
+    mappings: MappingRepository
+    sync_states: SyncStateRepository
+    tokens: TokenRepository
+    secrets: SecretStore
+
     def __init__(self, session: Session) -> None:
-        self._session = session
         self.sources = SqliteSourceRepository(session)
         self.mappings = SqliteMappingRepository(session)
         self.sync_states = SqliteSyncStateRepository(session)
         self.tokens = SqliteTokenRepository(session)
         self.secrets = SqliteSecretStore(session)
-
-    def commit(self) -> None:
-        self._session.commit()
-
-    def rollback(self) -> None:
-        self._session.rollback()
 
 
 class SqliteUnitOfWork:
@@ -455,9 +400,9 @@ class SqliteUnitOfWork:
         self._engine = engine
 
     @contextmanager
-    def begin(self) -> Iterator[_SqliteTransaction]:
+    def begin(self) -> Iterator[Transaction]:
         session = Session(self._engine)
-        tx = _SqliteTransaction(session)
+        tx = SqliteTransaction(session)
         try:
             with session.begin():
                 yield tx

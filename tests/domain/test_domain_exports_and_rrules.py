@@ -1,21 +1,19 @@
-"""Layer-1 domain tests: types, single rrules, errors, and exports."""
+"""Layer-1 domain tests: types, single rrules, and errors."""
 
 from dataclasses import replace
 
 import pytest
 
-from app.domain import (
-    CalendarEvent,
+from app.domain.errors import (
     CalendarParseError,
     DomainError,
     NotFoundError,
     TimeValueError,
     ValidationError,
-    build_vcalendar,
-    expand_object,
-    parse_vcalendar,
 )
-from app.domain.types import CalendarObject, SourceKind, SyncStatus
+from app.domain.expand import expand_object
+from app.domain.ical import build_vcalendar, parse_vcalendar
+from app.domain.types import CalendarEvent, CalendarObject, SourceKind, SyncStatus
 
 
 def _event(**overrides) -> CalendarEvent:
@@ -106,19 +104,3 @@ def test_expand_uses_rrules_only() -> None:
 def test_calendar_parse_error_rejects_bad_document() -> None:
     with pytest.raises(CalendarParseError):
         parse_vcalendar("not a calendar", "UTC")
-
-
-def test_domain_package_exports() -> None:
-    import app.domain as domain
-
-    for name in (
-        "CalendarEvent",
-        "SourceKind",
-        "expand_object",
-        "build_vcalendar",
-        "DomainError",
-        "NotFoundError",
-        "parse_feed",
-        "timezone_ok",
-    ):
-        assert hasattr(domain, name)

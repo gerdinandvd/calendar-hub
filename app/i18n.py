@@ -35,7 +35,6 @@ EN = {
     "status.error": "error",
     "status.na": "no sync",
     "color.blue": "blue",
-    "color.green": "green",
     "color.yellow": "yellow",
     "probe.ok": "ok",
     "probe.error": "error",
@@ -118,6 +117,8 @@ EN = {
     "sentence.feed_timeout": "The calendar feed did not respond in time.",
     "sentence.feed_size": "The calendar feed is larger than 20 MB.",
     "sentence.feed_read": "The calendar feed could not be read.",
+    "sentence.empty_scopes": "Choose at least one scope.",
+    "sentence.invalid_scopes": "Choose valid scopes.",
 }
 
 NL = {
@@ -155,7 +156,6 @@ NL = {
     "status.error": "fout",
     "status.na": "geen synchronisatie",
     "color.blue": "blauw",
-    "color.green": "groen",
     "color.yellow": "geel",
     "probe.ok": "in orde",
     "probe.error": "fout",
@@ -238,6 +238,8 @@ NL = {
     "sentence.feed_timeout": "De kalenderfeed antwoordde niet op tijd.",
     "sentence.feed_size": "De kalenderfeed is groter dan 20 MB.",
     "sentence.feed_read": "De kalenderfeed kon niet worden gelezen.",
+    "sentence.empty_scopes": "Kies minstens één scope.",
+    "sentence.invalid_scopes": "Kies geldige scopes.",
 }
 
 
@@ -278,15 +280,6 @@ def _keys(value: str) -> list[str] | None:
     if all(part in EN for part in parts):
         return parts
     return None
-
-
-def english(value: str) -> str:
-    """Render catalog keys as the English sentence. Other text stays as given."""
-
-    keys = _keys(value)
-    if keys is None:
-        return value
-    return " ".join(EN[key] for key in keys)
 
 
 def present(lang: str, value: str) -> str:

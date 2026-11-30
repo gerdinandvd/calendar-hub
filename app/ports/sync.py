@@ -29,17 +29,6 @@ class SyncCoordinator(Protocol):
         """Hold the slot, run optional prepare, mark running, then work in a thread."""
         ...
 
-    def run(
-        self,
-        source_id: str,
-        *,
-        actor: str,
-        work: Callable[[], ImportResult | RunStats],
-        wait: bool = True,
-    ) -> RunStats:
-        """Run work under the source slot and return stats."""
-        ...
-
     def is_stopping(self) -> bool: ...
 
     def arm(self) -> None:

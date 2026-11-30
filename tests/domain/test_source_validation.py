@@ -15,7 +15,6 @@ from app.domain.sources import (
     require_owner_and_host,
     validate_ics_auth_header,
     validate_ics_create,
-    validate_ics_update,
     validate_ics_url,
     validate_poll_seconds,
     validate_private_create,
@@ -121,8 +120,6 @@ def test_prepare_and_validate_ics_create_and_update() -> None:
         "poll_seconds",
         "ics_authorization_header",
     }
-
-    validate_ics_update("Feed", "UTC", True, require_ics_fields=True)
 
 
 def test_collection_paths_kind_policy_and_config_guards() -> None:
