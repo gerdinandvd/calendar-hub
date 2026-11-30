@@ -140,6 +140,11 @@ def _occurrence_starts(
         text = rule if rule.upper().startswith("RRULE:") else f"RRULE:{rule}"
         try:
             parsed = rrulestr(text, dtstart=dtstart)
+            # Cap infinite rules at the window end so unsatisfiable patterns
+            # (e.g. Feb 30) terminate inside dateutil instead of spinning in one
+            # next(). Skip when COUNT is set to avoid the count+until deprecation.
+            if hasattr(parsed, "replace") and getattr(parsed, "_count", None) is None:
+                parsed = parsed.replace(until=bound_end)
         except (ValueError, TypeError, OverflowError):
             continue
         try:

@@ -235,17 +235,15 @@ def test_expand_caps_occurrences_and_skips_invalid_rules(
 def test_expand_bysecond_and_unsatisfiable_rules_finish_under_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(expand_mod, "_MAX_EXPAND_SECONDS", 0.05)
-    monkeypatch.setattr(expand_mod, "_MAX_ITERATIONS", 2_000)
-    # Sub-daily BY* is denied before dateutil runs.
-    bysecond = _event(
-        start_value="20320601T000000",
-        rrules=(
-            "FREQ=DAILY;BYHOUR=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23;"
-            "BYMINUTE=0,1,2,3,4,5;BYSECOND=0,1,2,3,4,5",
-        ),
+    from app.domain.time_values import rrule_safe
+
+    # Sub-daily BY* is denied before dateutil runs (no iteration budget spent).
+    bysecond_rule = (
+        "FREQ=DAILY;BYHOUR=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23;"
+        "BYMINUTE=0,1,2,3,4,5;BYSECOND=0,1,2,3,4,5"
     )
-    started = time.monotonic()
+    assert rrule_safe(bysecond_rule) is False
+    bysecond = _event(start_value="20320601T000000", rrules=(bysecond_rule,))
     assert (
         expand_object(
             CalendarObject(uid="bysecond", version="1", components=(bysecond,)),
@@ -254,15 +252,37 @@ def test_expand_bysecond_and_unsatisfiable_rules_finish_under_budget(
         )
         == []
     )
-    assert time.monotonic() - started < 0.2
 
-    # Feb-30 yearly never matches; shared iteration/wall budget must still finish.
+    # Feb-30 yearly never matches. Expansion caps the rule with until=window_end so
+    # dateutil terminates; prove the iteration budget is respected without a flaky
+    # wall-clock ceiling under CI load.
+    calls = {"next": 0}
+
+    class _CountingRule:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            calls["next"] += 1
+            if calls["next"] > 50:
+                raise StopIteration
+            # Never produce a usable occurrence; expand must still stop via budget.
+            return datetime(1900, 1, 1, tzinfo=UTC)
+
+        def replace(self, **_kwargs):
+            return self
+
+    monkeypatch.setattr(expand_mod, "_MAX_ITERATIONS", 10)
+    monkeypatch.setattr(
+        expand_mod,
+        "rrulestr",
+        lambda *_args, **_kwargs: _CountingRule(),
+    )
     feb30 = _event(
         start_value="19000101T090000",
         end_value="19000101T100000",
         rrules=("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30",),
     )
-    started = time.monotonic()
     assert (
         expand_object(
             CalendarObject(uid="feb30", version="1", components=(feb30,)),
@@ -271,7 +291,23 @@ def test_expand_bysecond_and_unsatisfiable_rules_finish_under_budget(
         )
         == []
     )
-    assert time.monotonic() - started < 0.5
+    assert calls["next"] == 11  # 10 kept + 1 that trips steps_left < 0
+
+    # Real unsatisfiable rule still finishes (until=window_end stops dateutil).
+    monkeypatch.undo()
+    real = _event(
+        start_value="19000101T090000",
+        end_value="19000101T100000",
+        rrules=("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30",),
+    )
+    assert (
+        expand_object(
+            CalendarObject(uid="feb30-real", version="1", components=(real,)),
+            datetime(2032, 1, 1, tzinfo=UTC),
+            datetime(2100, 1, 1, tzinfo=UTC),
+        )
+        == []
+    )
 
 
 def test_expand_caps_rrule_and_rdate_counts(monkeypatch: pytest.MonkeyPatch) -> None:

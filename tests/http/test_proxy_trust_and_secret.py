@@ -75,6 +75,43 @@ def test_spoofed_xff_does_not_rotate_failed_auth_buckets(
         assert throttled.json()["error"] == "rate_limited"
 
 
+def test_production_default_trust_blocks_docker_sibling_xff_rotation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Compose ships empty HUB_TRUSTED_PROXIES so flat-network siblings cannot rotate XFF."""
+
+    # Clear any inherited trust; empty matches the production compose default.
+    monkeypatch.delenv("HUB_TRUSTED_PROXIES", raising=False)
+    with _client(
+        tmp_path,
+        monkeypatch,
+        peer=("172.18.0.5", 50000),  # typical Docker-network sibling peer
+        HUB_TRUSTED_PROXIES="",
+    ) as client:
+        assert client.app.state.settings.trusted_proxies == frozenset()
+        client.app.state.failed_auth_rates.limit = 2
+        for index in range(2):
+            resp = client.post(
+                "/mcp/",
+                headers={
+                    "Authorization": "Bearer wrong",
+                    "X-Forwarded-For": f"198.51.100.{index}",
+                },
+                content=b"{}",
+            )
+            assert resp.status_code == 401, index
+        throttled = client.post(
+            "/mcp/",
+            headers={
+                "Authorization": "Bearer wrong",
+                "X-Forwarded-For": "203.0.113.50",
+            },
+            content=b"{}",
+        )
+        assert throttled.status_code == 429
+        assert throttled.json()["error"] == "rate_limited"
+
+
 def test_proxy_secret_required_for_ui_and_tokens(tmp_path: Path, monkeypatch) -> None:
     secret = "test-proxy-secret"
     hits = {"tokens": 0, "sources": 0}

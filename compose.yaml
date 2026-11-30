@@ -9,7 +9,9 @@ services:
       HUB_INTERNAL_PASSWORD: ${HUB_INTERNAL_PASSWORD:?HUB_INTERNAL_PASSWORD is required}
       HUB_SECRET_KEY: ${HUB_SECRET_KEY:?HUB_SECRET_KEY is required}
       HUB_PROXY_SECRET: ${HUB_PROXY_SECRET:?HUB_PROXY_SECRET is required}
-      HUB_TRUSTED_PROXIES: ${HUB_TRUSTED_PROXIES:-172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}
+      # Empty default: do not trust X-Forwarded-* from Docker siblings. Set to the
+      # Caddy→hub peer CIDR only when that peer is pinned (never blanket RFC1918).
+      HUB_TRUSTED_PROXIES: ${HUB_TRUSTED_PROXIES:-}
       HUB_ICS_TIMEOUT: ${HUB_ICS_TIMEOUT:-30}
       HUB_RADICALE_URL: http://radicale:5232
       HUB_LITESTREAM_STATUS_PATH: /status/litestream-sync
