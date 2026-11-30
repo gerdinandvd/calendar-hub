@@ -153,6 +153,87 @@ def test_mapping_remember_and_batch_are_idempotent(db_engine) -> None:
         assert deleted is not None and deleted.deleted_at == "2026-01-05T00:00:00Z"
 
 
+def test_remember_batch_scopes_select_and_duplicate_keys_are_idempotent(
+    db_engine,
+) -> None:
+    from sqlalchemy import event
+
+    uow = SqliteUnitOfWork(db_engine)
+    with uow.begin() as tx:
+        tx.sources.add(_source("src-batch"))
+        for index in range(200):
+            tx.mappings.remember(
+                "src-batch",
+                f"seed-{index}",
+                f"uid-{index}",
+                "v1",
+                "2026-01-01T00:00:00Z",
+            )
+
+    selects: list[str] = []
+
+    def _capture(
+        _conn,
+        _cursor,
+        statement: str,
+        _parameters,
+        _context,
+        _executemany,
+    ) -> None:
+        if (
+            "event_mappings" in statement.lower()
+            and statement.lstrip().upper().startswith("SELECT")
+        ):
+            selects.append(statement)
+
+    event.listen(db_engine, "before_cursor_execute", _capture)
+    try:
+        with uow.begin() as tx:
+            tx.mappings.remember_batch(
+                [
+                    EventMappingRecord(
+                        id="dup-a",
+                        source_id="src-batch",
+                        external_id="dup",
+                        ical_uid="uid-dup",
+                        external_version="v1",
+                        last_synced_at="2026-01-06T00:00:00Z",
+                    ),
+                    EventMappingRecord(
+                        id="dup-b",
+                        source_id="src-batch",
+                        external_id="dup",
+                        ical_uid="uid-dup",
+                        external_version="v2",
+                        last_synced_at="2026-01-06T00:00:00Z",
+                    ),
+                    EventMappingRecord(
+                        id="new-1",
+                        source_id="src-batch",
+                        external_id="fresh",
+                        ical_uid="uid-fresh",
+                        external_version="v1",
+                        last_synced_at="2026-01-06T00:00:00Z",
+                    ),
+                ]
+            )
+    finally:
+        event.remove(db_engine, "before_cursor_execute", _capture)
+
+    assert selects, "expected a scoped SELECT for remember_batch"
+    assert len(selects) == 1
+    assert " IN (" in selects[0].upper() or " IN(" in selects[0].upper()
+    # Must not full-scan every mapping for the source.
+    assert "seed-0" not in selects[0]
+
+    with uow.begin() as tx:
+        dup = tx.mappings.get_by_external("src-batch", "dup")
+        assert dup is not None
+        assert dup.external_version == "v2"
+        assert tx.mappings.get_by_external("src-batch", "fresh") is not None
+        assert len(tx.mappings.list_for_source("src-batch")) == 202
+
+
 def test_token_repository_stores_hash_lists_and_revokes(db_engine) -> None:
     uow = SqliteUnitOfWork(db_engine)
     tok = AgentTokenRecord(

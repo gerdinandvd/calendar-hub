@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import threading
-import uuid
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Protocol
 
 import app.domain.ics_sync as ics_domain
+from app.application.ics_sync_apply import apply_deletes, apply_feed_meta, write_upserts
 from app.config import Settings
+from app.domain.agent import uid_from_href
 from app.domain.errors import (
     CalendarStoreError,
     CapacityError,
@@ -23,20 +23,14 @@ from app.domain.errors import (
     SyncStoppedError,
     ValidationError,
 )
-from app.domain.ical import build_object, with_stored_uid
 from app.domain.ics_sync import (
-    DeletePlan,
-    UpsertPlan,
     dump_cursor,
-    event_path,
     load_cursor,
-    plan_feed_meta,
     plan_snapshot,
     select_due_source_ids,
 )
 from app.domain.sources import KIND_STYLES, STATUS_LABELS, KindStyle
 from app.domain.types import (
-    EventMappingRecord,
     ImportResult,
     NotModified,
     RunStats,
@@ -59,9 +53,6 @@ from app.ports.system import AuditLogger, Cipher, Clock
 
 # Stored on sync_states; UI present() maps sentence.* keys.
 _PROCESS_STOPPED = "sentence.process_stopped"
-_WRITE_WORKERS = 8
-_PARALLEL_AT = 32
-_FLUSH_EVERY = 16
 
 
 class _Transaction(Protocol):
@@ -133,8 +124,6 @@ class IcsSyncService:
             allow_http = row.ics_allow_http
             cursor_raw = state.cursor
             collection = row.collection_path
-            name = row.name
-            color = row.color
             cipher_text = tx.secrets.get_ics_authorization(source_id)
         authorization = self._decrypt(cipher_text)
         try:
@@ -159,14 +148,15 @@ class IcsSyncService:
         )
         if self._coordinator.is_stopping():
             raise SyncStoppedError(stats=stats)
-        self._apply_feed_meta(
-            source_id,
-            collection,
-            name,
-            color,
-            timezone_name,
+        apply_feed_meta(
+            uow=self._uow,
+            store=self._store,
+            clock=self._clock,
+            source_id=source_id,
+            collection=collection,
             cal_name=loaded.cal_name,
             cal_timezone=loaded.cal_timezone,
+            stats=stats,
         )
         return ImportResult(
             stats,
@@ -279,13 +269,15 @@ class IcsSyncService:
     ) -> RunStats:
         stats = RunStats(seen=len(objects))
         try:
-            live = self._store.count_events(collection)
+            hrefs = self._store.list_event_hrefs(collection)
         except CalendarStoreError as exc:
             raise CalendarStoreError(
                 "The calendar could not be saved.",
                 operation="count",
                 stats=stats,
             ) from exc
+        live = len(hrefs)
+        occupied = frozenset(uid_from_href(href) for href in hrefs)
         with self._uow.begin() as tx:
             existing = tx.mappings.list_for_source(source_id)
         plan = plan_snapshot(
@@ -295,6 +287,7 @@ class IcsSyncService:
             existing,
             live_count=live,
             max_events=ics_domain.MAX_EVENTS,
+            occupied_ical_uids=occupied,
         )
         cancel = threading.Event()
 
@@ -302,10 +295,13 @@ class IcsSyncService:
             return stop() or cancel.is_set()
 
         try:
-            written = self._write_upserts(
-                source_id,
-                collection,
-                list(plan.to_upsert),
+            written = write_upserts(
+                uow=self._uow,
+                store=self._store,
+                clock=self._clock,
+                source_id=source_id,
+                collection=collection,
+                items=list(plan.to_upsert),
                 stop=should_stop,
                 cancel=cancel,
             )
@@ -323,219 +319,16 @@ class IcsSyncService:
             )
         if should_stop():
             raise SyncStoppedError(stats=stats)
-        deleted = self._apply_deletes(
-            source_id,
-            collection,
-            list(plan.to_delete),
+        deleted = apply_deletes(
+            uow=self._uow,
+            store=self._store,
+            clock=self._clock,
+            collection=collection,
+            items=list(plan.to_delete),
             stop=should_stop,
         )
         stats.deleted += deleted
         return stats
-
-    def _write_upserts(
-        self,
-        source_id: str,
-        collection: str,
-        items: list[UpsertPlan],
-        *,
-        stop: Callable[[], bool],
-        cancel: threading.Event,
-    ) -> int:
-        if not items:
-            return 0
-        pending: list[EventMappingRecord] = []
-        upserted = 0
-        when = self._clock.utc_stamp()
-
-        def flush() -> None:
-            nonlocal pending
-            if not pending:
-                return
-            batch = pending
-            pending = []
-            with self._uow.begin() as tx:
-                tx.mappings.remember_batch(batch)
-
-        def one(item: UpsertPlan) -> EventMappingRecord | None:
-            if stop():
-                raise SyncStoppedError()
-            path = event_path(collection, item.ical_uid)
-            body = build_object(with_stored_uid(item.obj, item.ical_uid)).encode(
-                "utf-8"
-            )
-            if item.verify_unchanged:
-                try:
-                    current = self._store.get_event(path)
-                except CalendarStoreError as exc:
-                    raise CalendarStoreError(
-                        "The calendar could not be saved.",
-                        operation="get",
-                    ) from exc
-                if current == body:
-                    return None
-            try:
-                self._store.put_event(path, body, fresh=item.is_new)
-            except CalendarStoreError as exc:
-                raise CalendarStoreError(
-                    "The calendar could not be saved.",
-                    operation="put",
-                ) from exc
-            return EventMappingRecord(
-                id=str(uuid.uuid4()),
-                source_id=source_id,
-                external_id=item.obj.uid,
-                ical_uid=item.ical_uid,
-                external_version=item.obj.version,
-                last_synced_at=when,
-                deleted_at=None,
-            )
-
-        try:
-            if len(items) < _PARALLEL_AT:
-                for item in items:
-                    if stop():
-                        raise SyncStoppedError()
-                    record = one(item)
-                    if record is not None:
-                        pending.append(record)
-                        upserted += 1
-                        if len(pending) >= _FLUSH_EVERY:
-                            flush()
-            else:
-                workers = min(_WRITE_WORKERS, len(items))
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    futures: list[Future[EventMappingRecord | None]] = []
-                    for item in items:
-                        if stop():
-                            cancel.set()
-                            for future in futures:
-                                future.cancel()
-                            raise SyncStoppedError()
-                        futures.append(pool.submit(one, item))
-                    try:
-                        for future in as_completed(futures):
-                            if stop():
-                                cancel.set()
-                                for pending_future in futures:
-                                    pending_future.cancel()
-                                raise SyncStoppedError()
-                            record = future.result()
-                            if record is not None:
-                                pending.append(record)
-                                upserted += 1
-                                if len(pending) >= _FLUSH_EVERY:
-                                    flush()
-                    except Exception:
-                        cancel.set()
-                        for pending_future in futures:
-                            pending_future.cancel()
-                        raise
-            flush()
-        except SyncStoppedError:
-            flush()
-            raise
-        except CalendarStoreError:
-            flush()
-            raise
-        return upserted
-
-    def _apply_deletes(
-        self,
-        source_id: str,
-        collection: str,
-        items: list[DeletePlan],
-        *,
-        stop: Callable[[], bool],
-    ) -> int:
-        if not items:
-            return 0
-        deleted = 0
-        flushed: list[str] = []
-        when = self._clock.utc_stamp()
-
-        def flush() -> None:
-            nonlocal flushed
-            if not flushed:
-                return
-            batch = flushed
-            flushed = []
-            with self._uow.begin() as tx:
-                tx.mappings.remember_delete_batch(batch, when)
-
-        try:
-            for item in items:
-                if stop():
-                    raise SyncStoppedError()
-                path = event_path(collection, item.ical_uid)
-                try:
-                    self._store.delete_event(path)
-                except CalendarStoreError as exc:
-                    raise CalendarStoreError(
-                        "The calendar could not be saved.",
-                        operation="delete",
-                    ) from exc
-                flushed.append(item.mapping_id)
-                deleted += 1
-                if len(flushed) >= _FLUSH_EVERY:
-                    flush()
-            flush()
-        except (SyncStoppedError, CalendarStoreError):
-            flush()
-            raise
-        return deleted
-
-    def _apply_feed_meta(
-        self,
-        source_id: str,
-        collection: str,
-        current_name: str,
-        current_color: str,
-        current_timezone: str,
-        *,
-        cal_name: str | None,
-        cal_timezone: str | None,
-    ) -> None:
-        if not cal_name and not cal_timezone:
-            return
-        with self._uow.begin() as tx:
-            taken = {row.name for row in tx.sources.list_all() if row.id != source_id}
-        plan = plan_feed_meta(
-            current_name,
-            current_timezone,
-            taken,
-            cal_name=cal_name,
-            cal_timezone=cal_timezone,
-        )
-        if plan.rename is None and plan.timezone is None:
-            return
-        if plan.rename is not None:
-            try:
-                self._store.update_properties(collection, plan.rename, current_color)
-            except CalendarStoreError as exc:
-                raise CalendarStoreError(
-                    "The calendar could not be saved.",
-                    operation="update",
-                ) from exc
-        stamp = self._clock.utc_stamp()
-        with self._uow.begin() as tx:
-            row = tx.sources.get(source_id)
-            if row is None:
-                return
-            updated = SourceRecord(
-                id=row.id,
-                kind=row.kind,
-                name=plan.rename if plan.rename is not None else row.name,
-                color=row.color,
-                collection_path=row.collection_path,
-                enabled=row.enabled,
-                timezone=(plan.timezone if plan.timezone is not None else row.timezone),
-                created_at=row.created_at,
-                updated_at=stamp,
-                poll_seconds=row.poll_seconds,
-                ics_url=row.ics_url,
-                ics_allow_http=row.ics_allow_http,
-            )
-            tx.sources.save(updated)
 
     def _status_view(
         self, row: SourceRecord, state: SyncStateRecord | None
