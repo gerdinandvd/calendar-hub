@@ -13,6 +13,7 @@ from tests.fakes import FakeRadicale
 
 from app.adapters.crypto import AesGcmCipher
 from app.adapters.sqlite import SqliteUnitOfWork, initialize_schema
+from app.adapters.sync import InProcessSyncCoordinator
 from app.application.sources import SourceService
 from app.config import Settings
 from app.domain.errors import (
@@ -21,6 +22,7 @@ from app.domain.errors import (
     ConflictError,
     NotFoundError,
     SecretKeyError,
+    SyncBusyError,
     ValidationError,
 )
 from app.domain.types import SyncStatus
@@ -67,22 +69,25 @@ def _settings(**overrides) -> Settings:
 
 def _service(
     engine: Engine, store: FakeRadicale | None = None
-) -> tuple[SourceService, FakeRadicale, FakeAudit]:
+) -> tuple[SourceService, FakeRadicale, FakeAudit, InProcessSyncCoordinator]:
     initialize_schema(engine)
     fake = store or FakeRadicale()
     audit = FakeAudit()
+    clock = FakeClock()
+    coordinator = InProcessSyncCoordinator(engine=engine, clock=clock, audit=audit)
     service = SourceService(
         uow=SqliteUnitOfWork(engine),
         calendar_store=fake,
-        clock=FakeClock(),
+        clock=clock,
         audit=audit,
         settings=_settings(),
+        coordinator=coordinator,
     )
-    return service, fake, audit
+    return service, fake, audit, coordinator
 
 
 def test_create_list_get_private_source(db_engine: Engine) -> None:
-    service, fake, audit = _service(db_engine)
+    service, fake, audit, _coord = _service(db_engine)
     created = service.create_private(name="Home", enabled=False)
     assert created.kind == "private"
     assert created.kind_label == "Private"
@@ -105,7 +110,7 @@ def test_create_list_get_private_source(db_engine: Engine) -> None:
 
 
 def test_rename_updates_radicale_and_rolls_back_on_conflict(db_engine: Engine) -> None:
-    service, fake, _audit = _service(db_engine)
+    service, fake, _audit, _coord = _service(db_engine)
     first = service.create_private(name="Home")
     second = service.create_private(name="Other")
     renamed = service.update_private(first.id, name="Home renamed")
@@ -121,7 +126,7 @@ def test_rename_updates_radicale_and_rolls_back_on_conflict(db_engine: Engine) -
 
 
 def test_timezone_only_update_skips_radicale(db_engine: Engine) -> None:
-    service, fake, _audit = _service(db_engine)
+    service, fake, _audit, _coord = _service(db_engine)
     created = service.create_private(name="Home")
     before = len(fake.calls)
     updated = service.update_private(created.id, timezone_name="Europe/Berlin")
@@ -130,7 +135,7 @@ def test_timezone_only_update_skips_radicale(db_engine: Engine) -> None:
 
 
 def test_set_enabled_and_confirm_delete_cascades(db_engine: Engine) -> None:
-    service, fake, audit = _service(db_engine)
+    service, fake, audit, _coord = _service(db_engine)
     created = service.create_private(name="Home", enabled=False)
     enabled = service.set_enabled(created.id, enabled=True)
     assert enabled.enabled == 1
@@ -164,7 +169,7 @@ def test_set_enabled_and_confirm_delete_cascades(db_engine: Engine) -> None:
 
 
 def test_capacity_and_duplicate_name(db_engine: Engine) -> None:
-    service, fake, _audit = _service(db_engine)
+    service, fake, _audit, _coord = _service(db_engine)
     service.create_private(name="Home")
     with pytest.raises(ConflictError):
         service.create_private(name="Home")
@@ -176,7 +181,7 @@ def test_capacity_and_duplicate_name(db_engine: Engine) -> None:
 
 
 def test_radicale_create_failure_leaves_no_row(db_engine: Engine) -> None:
-    service, fake, _audit = _service(db_engine)
+    service, fake, _audit, _coord = _service(db_engine)
     fake.fail_create = True
     with pytest.raises(CalendarStoreError) as raised:
         service.create_private(name="Away")
@@ -185,7 +190,7 @@ def test_radicale_create_failure_leaves_no_row(db_engine: Engine) -> None:
 
 
 def test_missing_source_raises_not_found(db_engine: Engine) -> None:
-    service, _fake, _audit = _service(db_engine)
+    service, _fake, _audit, _coord = _service(db_engine)
     with pytest.raises(NotFoundError):
         service.update_private("missing", name="Nope")
     with pytest.raises(NotFoundError):
@@ -193,7 +198,7 @@ def test_missing_source_raises_not_found(db_engine: Engine) -> None:
 
 
 def test_caldav_info(db_engine: Engine) -> None:
-    service, _fake, _audit = _service(db_engine)
+    service, _fake, _audit, _coord = _service(db_engine)
     created = service.create_private(name="Home")
     info = service.build_caldav_info()
     assert info.host == "localhost:8443"
@@ -204,7 +209,7 @@ def test_caldav_info(db_engine: Engine) -> None:
 
 
 def test_private_sync_status_is_na(db_engine: Engine) -> None:
-    service, _fake, _audit = _service(db_engine)
+    service, _fake, _audit, _coord = _service(db_engine)
     created = service.create_private(name="Home")
     with service._uow.begin() as tx:
         state = tx.sync_states.get(created.id)
@@ -219,12 +224,15 @@ def test_ics_source_lifecycle_create_update_toggle_and_delete(
     key = base64.urlsafe_b64encode(b"calendar-hub-local-dev-key-32b!!").decode()
     fake = FakeRadicale()
     audit = FakeAudit()
+    clock = FakeClock()
+    coordinator = InProcessSyncCoordinator(engine=db_engine, clock=clock, audit=audit)
     service = SourceService(
         uow=SqliteUnitOfWork(db_engine),
         calendar_store=fake,
-        clock=FakeClock(),
+        clock=clock,
         audit=audit,
         settings=_settings(secret_key=key),
+        coordinator=coordinator,
         cipher=AesGcmCipher(key),
     )
     created = service.create_ics(
@@ -286,6 +294,7 @@ def test_ics_source_lifecycle_create_update_toggle_and_delete(
         clock=FakeClock(),
         audit=FakeAudit(),
         settings=_settings(secret_key=""),
+        coordinator=InProcessSyncCoordinator(engine=db_engine, clock=FakeClock()),
     )
     with pytest.raises(SecretKeyError):
         no_cipher.create_ics(
@@ -294,3 +303,27 @@ def test_ics_source_lifecycle_create_update_toggle_and_delete(
             poll_seconds=600,
             ics_authorization_header="Bearer x",
         )
+
+
+def test_delete_and_update_reject_when_sync_slot_held(db_engine: Engine) -> None:
+    service, _fake, _audit, coordinator = _service(db_engine)
+    private = service.create_private(name="Home")
+    ics = service.create_ics(
+        name="Feed",
+        ics_url="https://example.test/feed.ics",
+        poll_seconds=600,
+    )
+    with coordinator.acquire(private.id):
+        with pytest.raises(SyncBusyError):
+            service.delete_source(private.id, confirm=True)
+        with pytest.raises(SyncBusyError):
+            service.update_private(private.id, name="Renamed")
+        with pytest.raises(SyncBusyError):
+            service.set_enabled(private.id, enabled=False)
+    with coordinator.acquire(ics.id):
+        with pytest.raises(SyncBusyError):
+            service.update_ics(ics.id, name="Feed Renamed")
+        with pytest.raises(SyncBusyError):
+            service.delete_source(ics.id, confirm=True)
+    service.delete_source(private.id, confirm=True)
+    service.delete_source(ics.id, confirm=True)

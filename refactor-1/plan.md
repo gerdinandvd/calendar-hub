@@ -105,4 +105,15 @@ Per [test-pyramid.md](test-pyramid.md):
 - [x] No owner JSON API required for normal operation
 - [x] MCP reads do not write SQLite; Radicale is sole event store
 - [x] ICS + private + tokens + backups work under Docker E2E
-- [x] Test mix matches the pyramid intent; critical invariants listed in test-pyramid.md are covered
+- [ ] Test mix matches the pyramid intent; critical invariants listed in test-pyramid.md are covered
+
+## Phase 10 — Follow-up contract (canvas Phases A–F)
+
+Binding work items live in the PR #10 agent execution canvas. Do not treat Phases 0–9 checkboxes as proof that A–F are done.
+
+- [x] Phase A — Concurrency & integrity: stuck running reset on startup, SyncCoordinator on SourceService mutations, IntegrityError mapped by constraint
+- [ ] Phase B — Event identity & path safety
+- [ ] Phase C — Security (RRULE denylist, XFF trust, KOPIA required, hub proxy secret)
+- [ ] Phase D — ICS scale (remember_batch, capacity, feed-meta soft-fail)
+- [ ] Phase E — Architecture honesty (UnitOfWork/Transaction, health→Settings, dead code)
+- [ ] Phase F — Expand/scheduler/MCP E2E REPORT; docs honesty; rebalance tests

@@ -87,11 +87,14 @@ class InProcessSyncCoordinator:
         *,
         actor: str,
         work: Callable[[], ImportResult | RunStats],
+        prepare: Callable[[], None] | None = None,
     ) -> None:
         lock = self._slot(source_id)
         if not lock.acquire(blocking=False):
             raise SyncBusyError()
         try:
+            if prepare is not None:
+                prepare()
             if self._engine is not None:
                 self._mark_running(source_id, self._now())
             self._spawn(lock, source_id, actor, work)

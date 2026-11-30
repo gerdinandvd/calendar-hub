@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Protocol
 
@@ -57,6 +57,8 @@ from app.ports.repositories import (
 from app.ports.sync import SyncCoordinator
 from app.ports.system import AuditLogger, Cipher, Clock
 
+# Stored on sync_states; UI present() maps sentence.* keys.
+_PROCESS_STOPPED = "sentence.process_stopped"
 _WRITE_WORKERS = 8
 _PARALLEL_AT = 32
 _FLUSH_EVERY = 16
@@ -172,30 +174,55 @@ class IcsSyncService:
             True,
         )
 
-    def start_sync(self, source_id: str, *, actor: str = "owner") -> None:
+    def reset_stuck_running(self) -> int:
+        """Mark abandoned running syncs as error so they become due again.
+
+        Call from process startup before the scheduler starts. Safe when the
+        scheduler is disabled in tests — expose this callable rather than
+        relying on lifespan alone.
+        """
+
+        stamp = self._clock.utc_stamp()
+        reset = 0
         with self._uow.begin() as tx:
-            row = tx.sources.get(source_id)
-            state = tx.sync_states.get(source_id)
-        if row is None:
-            raise NotFoundError("Not found.")
-        if row.kind is not SourceKind.ICS:
-            raise ValidationError(
-                "Sync is not used for this source.",
-                code="sync_not_supported",
-            )
-        if not row.enabled:
-            raise ValidationError(
-                "Sync is turned off for this source.",
-                code="sync_disabled",
-            )
-        if state is not None and state.status is SyncStatus.RUNNING:
-            raise SyncBusyError()
+            for state in tx.sync_states.list_all():
+                if state.status is not SyncStatus.RUNNING:
+                    continue
+                tx.sync_states.save(
+                    replace(
+                        state,
+                        status=SyncStatus.ERROR,
+                        last_error_at=stamp,
+                        last_error_message=_PROCESS_STOPPED,
+                    )
+                )
+                reset += 1
+        return reset
+
+    def start_sync(self, source_id: str, *, actor: str = "owner") -> None:
+        def prepare() -> None:
+            with self._uow.begin() as tx:
+                row = tx.sources.get(source_id)
+            if row is None:
+                raise NotFoundError("Not found.")
+            if row.kind is not SourceKind.ICS:
+                raise ValidationError(
+                    "Sync is not used for this source.",
+                    code="sync_not_supported",
+                )
+            if not row.enabled:
+                raise ValidationError(
+                    "Sync is turned off for this source.",
+                    code="sync_disabled",
+                )
 
         def work() -> ImportResult:
             return self.import_source(source_id)
 
         try:
-            self._coordinator.start_background(source_id, actor=actor, work=work)
+            self._coordinator.start_background(
+                source_id, actor=actor, work=work, prepare=prepare
+            )
         except SyncBusyError:
             raise
 
