@@ -101,6 +101,16 @@ def test_compose_scopes_secrets_per_service() -> None:
 
     # Production compose must never forward SSRF allowlist overrides.
     assert "HUB_ICS_ALLOW_HOSTS" not in envs["hub"]
+    assert "HUB_PROXY_SECRET" in envs["hub"]
+    assert "HUB_PROXY_SECRET" in envs["caddy"]
+    assert "HUB_TRUSTED_PROXIES" in envs["hub"]
+
+
+def test_compose_requires_kopia_and_proxy_secrets() -> None:
+    text = (ROOT / "compose.yaml").read_text(encoding="utf-8")
+    assert "KOPIA_PASSWORD: ${KOPIA_PASSWORD:?KOPIA_PASSWORD is required}" in text
+    assert "local-dev-only" not in text
+    assert "HUB_PROXY_SECRET: ${HUB_PROXY_SECRET:?HUB_PROXY_SECRET is required}" in text
 
 
 def test_caddy_uses_owner_allowlist_and_security_headers() -> None:
@@ -109,6 +119,7 @@ def test_caddy_uses_owner_allowlist_and_security_headers() -> None:
     assert "HUB_INTERNAL_BASIC" not in caddyfile
     assert "HUB_INTERNAL_BASIC" not in entrypoint
     assert "HUB_INTERNAL_PASSWORD" not in entrypoint
+    assert "X-Hub-Proxy-Secret" in caddyfile
     assert caddyfile.count("basic_auth") >= 3
     for header in (
         "X-Frame-Options",

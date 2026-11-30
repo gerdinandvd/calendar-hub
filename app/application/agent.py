@@ -51,6 +51,7 @@ from app.domain.errors import (
 from app.domain.expand import expand_object
 from app.domain.ical import build_object, build_vcalendar, parse_vcalendar
 from app.domain.ics_sync import event_path, is_safe_event_resource_id
+from app.domain.net import failed_auth_key
 from app.domain.types import (
     CalendarObject,
     SourceRecord,
@@ -107,7 +108,7 @@ class AgentService:
         client_ip: str = "unknown",
         write: bool = False,
     ) -> VerifiedToken:
-        ip_key = f"ip:{client_ip or 'unknown'}"
+        ip_key = failed_auth_key(client_ip)
         if self._failed_auth_rates.is_limited(ip_key):
             raise RateLimitedError("Too many failed authentication attempts.")
         verified = self._verify_bearer(authorization)
@@ -475,7 +476,7 @@ class AgentService:
                 for obj in objects:
                     try:
                         occurrences = expand_object(obj, start, end)
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, OverflowError):
                         continue
                     for item in occurrences:
                         if needle and not event_matches_query(item.event, needle):

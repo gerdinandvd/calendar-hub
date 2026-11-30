@@ -12,6 +12,7 @@
 
 	@open path /mcp /mcp/*
 	handle @open {
+		# MCP stays bearer-auth only; do not inject the hub proxy secret.
 		reverse_proxy hub:8000
 	}
 
@@ -37,6 +38,7 @@
 		}
 		reverse_proxy hub:8000 {
 			header_up -Authorization
+			header_up X-Hub-Proxy-Secret {$HUB_PROXY_SECRET}
 		}
 	}
 }

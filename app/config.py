@@ -28,6 +28,8 @@ class Settings:
     litestream_heartbeat_path: str
     kopia_status_path: str
     ics_allow_hosts: frozenset[str] = frozenset()
+    trusted_proxies: frozenset[str] = frozenset()
+    proxy_secret: str = ""
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> Settings:
@@ -49,11 +51,17 @@ class Settings:
             ).strip(),
             kopia_status_path=env.get("HUB_KOPIA_STATUS_PATH", "").strip(),
             ics_allow_hosts=_host_set(env.get("HUB_ICS_ALLOW_HOSTS", "")),
+            trusted_proxies=_csv_set(env.get("HUB_TRUSTED_PROXIES", "")),
+            proxy_secret=env.get("HUB_PROXY_SECRET", "").strip(),
         )
 
 
 def _host_set(raw: str) -> frozenset[str]:
     return frozenset(item.strip().lower() for item in raw.split(",") if item.strip())
+
+
+def _csv_set(raw: str) -> frozenset[str]:
+    return frozenset(item.strip() for item in raw.split(",") if item.strip())
 
 
 def _positive_float(raw: str, default: float) -> float:

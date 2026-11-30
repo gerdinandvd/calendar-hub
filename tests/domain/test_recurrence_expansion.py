@@ -179,6 +179,12 @@ def test_expand_preserves_wall_clock_across_dst_transitions() -> None:
         "RRULE:FREQ=SECONDLY;INTERVAL=1",
         "INTERVAL=2",
         "FREQ=UNKNOWN",
+        "FREQ=DAILY;BYSECOND=0,1,2,3,4,5",
+        "FREQ=DAILY;BYHOUR=0,1,2,3,4,5,6,7,8,9,10,11",
+        "FREQ=DAILY;BYMINUTE=0,15,30,45",
+        "FREQ=MONTHLY;BYSETPOS=0",
+        "FREQ=DAILY;INTERVAL=1000",
+        "FREQ=YEARLY;BYSETPOS=999",
     ],
 )
 def test_expand_rejects_disallowed_rrule_frequencies(rule: str) -> None:
@@ -224,3 +230,103 @@ def test_expand_caps_occurrences_and_skips_invalid_rules(
         datetime(2032, 8, 1),
     )
     assert len(found) == 5
+
+
+def test_expand_bysecond_and_unsatisfiable_rules_finish_under_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(expand_mod, "_MAX_EXPAND_SECONDS", 0.05)
+    monkeypatch.setattr(expand_mod, "_MAX_ITERATIONS", 2_000)
+    # Sub-daily BY* is denied before dateutil runs.
+    bysecond = _event(
+        start_value="20320601T000000",
+        rrules=(
+            "FREQ=DAILY;BYHOUR=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23;"
+            "BYMINUTE=0,1,2,3,4,5;BYSECOND=0,1,2,3,4,5",
+        ),
+    )
+    started = time.monotonic()
+    assert (
+        expand_object(
+            CalendarObject(uid="bysecond", version="1", components=(bysecond,)),
+            datetime(2032, 6, 1, tzinfo=UTC),
+            datetime(2032, 6, 3, tzinfo=UTC),
+        )
+        == []
+    )
+    assert time.monotonic() - started < 0.2
+
+    # Feb-30 yearly never matches; shared iteration/wall budget must still finish.
+    feb30 = _event(
+        start_value="19000101T090000",
+        end_value="19000101T100000",
+        rrules=("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30",),
+    )
+    started = time.monotonic()
+    assert (
+        expand_object(
+            CalendarObject(uid="feb30", version="1", components=(feb30,)),
+            datetime(2032, 1, 1, tzinfo=UTC),
+            datetime(2100, 1, 1, tzinfo=UTC),
+        )
+        == []
+    )
+    assert time.monotonic() - started < 0.5
+
+
+def test_expand_caps_rrule_and_rdate_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(expand_mod, "_MAX_RRULES", 1)
+    monkeypatch.setattr(expand_mod, "_MAX_RDATES", 1)
+    master = _event(
+        rrules=("FREQ=DAILY;COUNT=2", "FREQ=WEEKLY;COUNT=5"),
+        rdates=(
+            Mark(value="20320608T150000", all_day=False, timezone="UTC"),
+            Mark(value="20320609T150000", all_day=False, timezone="UTC"),
+        ),
+    )
+    found = expand_object(
+        CalendarObject(uid="capped-rules", version="1", components=(master,)),
+        datetime(2032, 6, 1, tzinfo=UTC),
+        datetime(2032, 6, 15, tzinfo=UTC),
+    )
+    starts = [item.start for item in found]
+    assert "2032-06-01T09:00:00" in starts
+    assert "2032-06-02T09:00:00" in starts
+    assert "2032-06-08T15:00:00" in starts
+    assert "2032-06-09T15:00:00" not in starts
+
+
+def test_expand_swallows_overflow_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Boom:
+        def __iter__(self):
+            raise OverflowError("year out of range")
+
+    monkeypatch.setattr(
+        expand_mod,
+        "rrulestr",
+        lambda *_args, **_kwargs: _Boom(),
+    )
+    master = _event(rrules=("FREQ=DAILY;COUNT=3",))
+    found = expand_object(
+        CalendarObject(uid="overflow", version="1", components=(master,)),
+        datetime(2032, 6, 1, tzinfo=UTC),
+        datetime(2032, 6, 10, tzinfo=UTC),
+    )
+    assert found == []
+
+
+def test_map_rrule_rejects_subdaily_by_and_extreme_interval() -> None:
+    from app.domain.errors import TimeValueError
+    from app.domain.time_values import map_rrule
+
+    assert map_rrule("FREQ=DAILY;INTERVAL=2") == "FREQ=DAILY;INTERVAL=2"
+    for bad in (
+        "FREQ=DAILY;BYSECOND=1",
+        "FREQ=WEEKLY;BYHOUR=9",
+        "FREQ=MONTHLY;BYMINUTE=30",
+        "FREQ=DAILY;INTERVAL=500",
+        "FREQ=YEARLY;BYSETPOS=0",
+        "FREQ=MONTHLY;BYSETPOS=400",
+    ):
+        with pytest.raises(TimeValueError):
+            map_rrule(bad)

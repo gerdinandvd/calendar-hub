@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
-import re
+import time
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from dateutil.rrule import rrulestr
 
+from app.domain.time_values import rrule_safe
 from app.domain.types import CalendarEvent, CalendarObject, Mark, Occurrence
 
 # Cap expansions and rule scans so forever/sub-daily/distant RRULEs cannot DoS memory or CPU.
 _MAX_OCCURRENCES = 400
 _MAX_ITERATIONS = 20_000
-_ALLOWED_FREQS = frozenset({"DAILY", "WEEKLY", "MONTHLY", "YEARLY"})
-_FREQ_RE = re.compile(r"(?:^|;)FREQ=([A-Z]+)(?:;|$)", re.IGNORECASE)
+_MAX_RRULES = 8
+_MAX_RDATES = 64
+_MAX_EXPAND_SECONDS = 0.25
 
 
 def expand_object(
@@ -29,7 +31,7 @@ def expand_object(
         for item in obj.components[1:]
         if item.recurrence_id is not None
     }
-    rules = list(master.rrules)
+    rules = list(master.rrules)[:_MAX_RRULES]
     if not rules and master.recurrence_id is None:
         if _overlaps_window(master, window_start, window_end):
             return [
@@ -128,17 +130,22 @@ def _occurrence_starts(
     moments: list[datetime | date] = []
     bound_start = _as_datetime(window_start)
     bound_end = _as_datetime(window_end)
+    deadline = time.monotonic() + _MAX_EXPAND_SECONDS
+    steps_left = _MAX_ITERATIONS
     for rule in rules:
-        if not _rule_freq_allowed(rule):
+        if steps_left <= 0 or time.monotonic() >= deadline:
+            break
+        if not rrule_safe(rule):
             continue
         text = rule if rule.upper().startswith("RRULE:") else f"RRULE:{rule}"
         try:
             parsed = rrulestr(text, dtstart=dtstart)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             continue
         try:
-            for steps, moment in enumerate(parsed, start=1):
-                if steps > _MAX_ITERATIONS:
+            for moment in parsed:
+                steps_left -= 1
+                if steps_left < 0 or time.monotonic() >= deadline:
                     break
                 aware = _as_datetime(moment)
                 if aware < bound_start:
@@ -148,21 +155,13 @@ def _occurrence_starts(
                 moments.append(moment)
                 if len(moments) >= _MAX_OCCURRENCES:
                     return moments
-        except TypeError:
+        except (TypeError, OverflowError, ValueError):
             continue
-    for mark in master.rdates:
+    for mark in master.rdates[:_MAX_RDATES]:
         moment = _to_moment(mark.value, mark.all_day, mark.timezone or master.timezone)
         if bound_start <= _as_datetime(moment) <= bound_end:
             moments.append(moment)
     return moments
-
-
-def _rule_freq_allowed(rule: str) -> bool:
-    body = rule.strip()
-    if body.upper().startswith("RRULE:"):
-        body = body[6:]
-    match = _FREQ_RE.search(body)
-    return match is not None and match.group(1).upper() in _ALLOWED_FREQS
 
 
 def _duration(event: CalendarEvent) -> timedelta | None:

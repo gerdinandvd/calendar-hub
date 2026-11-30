@@ -156,7 +156,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         bind_mcp(app.state.agent_service)
         mcp_asgi = build_mcp_app()
         _mcp_mount.app = AgentBearerMiddleware(
-            mcp_asgi, agent_service=app.state.agent_service
+            mcp_asgi,
+            agent_service=app.state.agent_service,
+            trusted_proxies=settings.trusted_proxies,
         )
         coordinator.arm()
         app.state.ics_sync_service.reset_stuck_running()

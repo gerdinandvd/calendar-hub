@@ -337,7 +337,7 @@ def test_mcp_http_scopes_body_limit_and_rate_limits(hub_client, fake_radicale) -
     assert oversized.status_code == 413
     assert oversized.json()["error"] == "payload_too_large"
 
-    # Failed-auth rate limit triggers 429 by client IP.
+    # Failed-auth rate limit triggers 429 by client IP (XFF ignored without trust).
     client.app.state.failed_auth_rates.limit = 2
     bad_headers = {"Authorization": "Bearer wrong", "X-Forwarded-For": "198.51.100.9"}
     assert client.post("/mcp/", headers=bad_headers, content=b"{}").status_code == 401
@@ -345,6 +345,7 @@ def test_mcp_http_scopes_body_limit_and_rate_limits(hub_client, fake_radicale) -
     throttled = client.post("/mcp/", headers=bad_headers, content=b"{}")
     assert throttled.status_code == 429
     assert throttled.json()["error"] == "rate_limited"
+    client.app.state.failed_auth_rates._hits.clear()
 
     # Per-token rate limit triggers 429 on valid token.
     client.app.state.agent_rates.limit = 1
