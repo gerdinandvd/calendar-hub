@@ -135,10 +135,18 @@ def plan_snapshot(
     *,
     live_count: int,
     max_events: int = MAX_EVENTS,
+    occupied_ical_uids: set[str] | frozenset[str] | None = None,
 ) -> SnapshotPlan:
-    """Decide upserts, deletes, and capacity cutoff for one feed snapshot."""
+    """Decide upserts, deletes, and capacity cutoff for one feed snapshot.
+
+    ``occupied_ical_uids`` are resource ids already present in the calendar
+    store. Unmapped feed objects whose deterministic path is already occupied
+    (PUT-before-remember crash) are not net-new for capacity and use
+    ``is_new=False`` so PUT is not conditioned as a create.
+    """
 
     _ = collection_path
+    occupied = occupied_ical_uids or frozenset()
     by_external = {row.external_id: row for row in existing_mappings}
     live = live_count
     upserts: list[UpsertPlan] = []
@@ -148,26 +156,29 @@ def plan_snapshot(
     for obj in objects:
         present.add(obj.uid)
         mapping = by_external.get(obj.uid)
-        is_new = mapping is None or mapping.deleted_at is not None
-        if is_new and live >= max_events:
-            capacity_exceeded = True
-            break
-        if is_new:
-            live += 1
         if mapping is not None:
             ical_uid = mapping.ical_uid
         else:
             ical_uid = deterministic_ical_uid(source_id, obj.uid)
+        mapped_live = mapping is not None and mapping.deleted_at is None
+        already_present = ical_uid in occupied
+        # Capacity and fresh PUT only for objects that would add a store slot.
+        needs_slot = not mapped_live and not already_present
+        if needs_slot and live >= max_events:
+            capacity_exceeded = True
+            break
+        if needs_slot:
+            live += 1
         verify = (
-            mapping is not None
-            and mapping.deleted_at is None
+            mapped_live
+            and mapping is not None
             and mapping.external_version == obj.version
         )
         upserts.append(
             UpsertPlan(
                 obj=obj,
                 ical_uid=ical_uid,
-                is_new=is_new,
+                is_new=needs_slot,
                 verify_unchanged=verify,
             )
         )

@@ -190,6 +190,39 @@ def test_plan_snapshot_capacity_cutoff_suppresses_deletes_and_allows_edits() -> 
     assert len(at_cap_edit.to_upsert) == 2
 
 
+def test_plan_snapshot_occupied_uids_are_not_net_new_for_capacity() -> None:
+    """PUT-before-remember orphans already counted in live_count must not wedge."""
+
+    source_id = "src-1"
+    orphan_uid = deterministic_ical_uid(source_id, "orphan")
+    plan = plan_snapshot(
+        source_id,
+        "/owner/ics-src-1/",
+        (_object("orphan", "v1"), _object("brand-new", "v1")),
+        [],
+        live_count=1,
+        max_events=1,
+        occupied_ical_uids={orphan_uid},
+    )
+    assert plan.capacity_exceeded is True
+    by_uid = {item.obj.uid: item for item in plan.to_upsert}
+    assert list(by_uid) == ["orphan"]
+    assert by_uid["orphan"].is_new is False
+    assert by_uid["orphan"].ical_uid == orphan_uid
+
+    recovered = plan_snapshot(
+        source_id,
+        "/owner/ics-src-1/",
+        (_object("orphan", "v1"),),
+        [],
+        live_count=1,
+        max_events=1,
+        occupied_ical_uids={orphan_uid},
+    )
+    assert recovered.capacity_exceeded is False
+    assert recovered.to_upsert[0].is_new is False
+
+
 def test_plan_feed_meta_rules() -> None:
     empty = plan_feed_meta("Feed", "UTC", set(), cal_name=None, cal_timezone=None)
     assert empty.rename is None

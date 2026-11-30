@@ -290,6 +290,55 @@ def test_import_idempotent_after_put_before_remember_crash(db_engine: Engine) ->
     assert rows[0].ical_uid == ical_uid
 
 
+def test_import_idempotent_after_put_before_remember_crash_near_capacity(
+    db_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Orphan PUT already counted in live_count must not permanently capacity-wedge."""
+
+    monkeypatch.setattr("app.domain.ics_sync.MAX_EVENTS", 1)
+    sync, sources, store, feed, coordinator = _service(db_engine)
+    created = sources.create_ics(name="Feed", ics_url="https://example.com/feed.ics")
+    obj = _object("one")
+    feed.result = FeedSnapshot(objects=(obj,), etag='"e1"', last_modified=None)
+
+    ical_uid = deterministic_ical_uid(created.id, "one")
+    path = event_path(created.collection_path, ical_uid)
+    store.events[path] = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+        f"UID:{ical_uid}\r\nDTSTAMP:20261001T080000Z\r\n"
+        "DTSTART;TZID=Europe/Amsterdam:20261007T090015\r\n"
+        "DTEND;TZID=Europe/Amsterdam:20261007T100015\r\n"
+        "SUMMARY:one\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    ).encode()
+
+    sync.start_sync(created.id)
+    assert coordinator.wait_for(created.id) == "ok"
+    assert source_state(db_engine, created.id)["cursor"] is not None
+    assert len(store.events) == 1
+    with SqliteUnitOfWork(db_engine).begin() as tx:
+        rows = tx.mappings.list_for_source(created.id)
+    assert len(rows) == 1
+    assert rows[0].ical_uid == ical_uid
+
+
+def test_parallel_failure_flushes_completed_mappings(db_engine: Engine) -> None:
+    sync, sources, store, feed, coordinator = _service(db_engine)
+    created = sources.create_ics(name="Feed", ics_url="https://example.com/feed.ics")
+    objects = tuple(_object(f"e{number}") for number in range(40))
+    feed.result = FeedSnapshot(objects=objects, etag='"e1"', last_modified=None)
+    store.fail_after = 8
+    sync.start_sync(created.id)
+    assert coordinator.wait_for(created.id) == "error"
+    mapped = source_mappings(db_engine, created.id)
+    assert len(mapped) >= 1
+    # Every remembered mapping must correspond to a store object (no lost flushes).
+    for row in mapped:
+        path = event_path(created.collection_path, row["ical_uid"])
+        assert path in store.events
+    # Successful puts that finished before the failure must have been remembered.
+    assert len(mapped) == len(store.events)
+
+
 def test_not_modified_and_fail_safe_errors_preserve_collection_and_cursor(
     db_engine: Engine,
 ) -> None:
@@ -529,6 +578,71 @@ def test_capacity_cutoff_keeps_partial_writes_and_allows_subsequent_edits(
     assert coordinator.wait_for(created.id) == "ok"
     assert len(store.events) == 2
     assert source_state(db_engine, created.id)["cursor"] is not None
+
+
+def test_feed_meta_rename_conflict_soft_fails_and_keeps_cursor(
+    db_engine: Engine,
+) -> None:
+    sync, sources, store, feed, coordinator = _service(db_engine)
+    created = sources.create_ics(name="Feed", ics_url="https://example.com/feed.ics")
+    feed.result = FeedSnapshot(
+        objects=(_object("one"),),
+        etag='"e1"',
+        last_modified=None,
+        cal_name="Claimed",
+        cal_timezone="Europe/Berlin",
+    )
+
+    def steal_name_after_proppatch(path: str, display_name: str, color: str) -> None:
+        store.calls.append(("proppatch", path, display_name, color))
+        if display_name == "Claimed":
+            # Race: another source claims the name after plan_feed_meta ran.
+            sources.create_ics(
+                name="Claimed", ics_url="https://example.com/claimed.ics"
+            )
+
+    store.update_properties = steal_name_after_proppatch  # type: ignore[method-assign]
+    sync.start_sync(created.id)
+    assert coordinator.wait_for(created.id) == "ok"
+    state = source_state(db_engine, created.id)
+    assert state["status"] == "ok"
+    assert state["cursor"] is not None
+    detail = sources.get_source(created.id)
+    assert detail is not None
+    assert detail.name == "Feed"
+    assert detail.timezone == "Europe/Berlin"
+    assert len(store.events) == 1
+    # Colliding PROPPATCH must be rolled back to the pre-sync displayname.
+    assert ("proppatch", created.collection_path, "Claimed", "#f9ab00") in store.calls
+    assert ("proppatch", created.collection_path, "Feed", "#f9ab00") in store.calls
+
+
+def test_feed_meta_re_reads_owner_rename_during_sync(db_engine: Engine) -> None:
+    sync, sources, store, feed, coordinator = _service(db_engine)
+    created = sources.create_ics(name="Feed", ics_url="https://example.com/feed.ics")
+    feed.hold = threading.Event()
+    feed.result = FeedSnapshot(
+        objects=(_object("one"),),
+        etag='"e1"',
+        last_modified=None,
+        cal_name="Owner Name",
+        cal_timezone=None,
+    )
+    sync.start_sync(created.id)
+    assert feed.fetch_started.wait(2)
+    # Simulate an out-of-band rename while the feed fetch is in flight. SourceService
+    # mutations are locked during sync; re-read must still see the latest row.
+    with SqliteUnitOfWork(db_engine).begin() as tx:
+        row = tx.sources.get(created.id)
+        assert row is not None
+        tx.sources.save(replace(row, name="Owner Name"))
+    feed.hold.set()
+    assert coordinator.wait_for(created.id) == "ok"
+    detail = sources.get_source(created.id)
+    assert detail is not None
+    assert detail.name == "Owner Name"
+    # Re-read saw the owner rename already matching cal_name → no PROPPATCH.
+    assert not any(call[0] == "proppatch" for call in store.calls)
 
 
 def test_messy_uid_metadata_update_and_url_change_clears_cursor(

@@ -13,9 +13,11 @@ from typing import Protocol
 
 import app.domain.ics_sync as ics_domain
 from app.config import Settings
+from app.domain.agent import uid_from_href
 from app.domain.errors import (
     CalendarStoreError,
     CapacityError,
+    ConflictError,
     FeedFetchError,
     NotFoundError,
     SecretKeyError,
@@ -133,8 +135,6 @@ class IcsSyncService:
             allow_http = row.ics_allow_http
             cursor_raw = state.cursor
             collection = row.collection_path
-            name = row.name
-            color = row.color
             cipher_text = tx.secrets.get_ics_authorization(source_id)
         authorization = self._decrypt(cipher_text)
         try:
@@ -162,11 +162,9 @@ class IcsSyncService:
         self._apply_feed_meta(
             source_id,
             collection,
-            name,
-            color,
-            timezone_name,
             cal_name=loaded.cal_name,
             cal_timezone=loaded.cal_timezone,
+            stats=stats,
         )
         return ImportResult(
             stats,
@@ -279,13 +277,15 @@ class IcsSyncService:
     ) -> RunStats:
         stats = RunStats(seen=len(objects))
         try:
-            live = self._store.count_events(collection)
+            hrefs = self._store.list_event_hrefs(collection)
         except CalendarStoreError as exc:
             raise CalendarStoreError(
                 "The calendar could not be saved.",
                 operation="count",
                 stats=stats,
             ) from exc
+        live = len(hrefs)
+        occupied = frozenset(uid_from_href(href) for href in hrefs)
         with self._uow.begin() as tx:
             existing = tx.mappings.list_for_source(source_id)
         plan = plan_snapshot(
@@ -295,6 +295,7 @@ class IcsSyncService:
             existing,
             live_count=live,
             max_events=ics_domain.MAX_EVENTS,
+            occupied_ical_uids=occupied,
         )
         cancel = threading.Event()
 
@@ -390,6 +391,23 @@ class IcsSyncService:
                 deleted_at=None,
             )
 
+        def retain_completed(
+            futures: list[Future[EventMappingRecord | None]],
+            seen: set[int],
+        ) -> None:
+            nonlocal upserted
+            for future in futures:
+                if id(future) in seen:
+                    continue
+                try:
+                    record = future.result(timeout=5)
+                except Exception:
+                    continue
+                seen.add(id(future))
+                if record is not None:
+                    pending.append(record)
+                    upserted += 1
+
         try:
             if len(items) < _PARALLEL_AT:
                 for item in items:
@@ -412,12 +430,15 @@ class IcsSyncService:
                                 future.cancel()
                             raise SyncStoppedError()
                         futures.append(pool.submit(one, item))
+                    seen: set[int] = set()
                     try:
                         for future in as_completed(futures):
+                            seen.add(id(future))
                             if stop():
                                 cancel.set()
                                 for pending_future in futures:
                                     pending_future.cancel()
+                                retain_completed(futures, seen)
                                 raise SyncStoppedError()
                             record = future.result()
                             if record is not None:
@@ -429,12 +450,10 @@ class IcsSyncService:
                         cancel.set()
                         for pending_future in futures:
                             pending_future.cancel()
+                        retain_completed(futures, seen)
                         raise
             flush()
-        except SyncStoppedError:
-            flush()
-            raise
-        except CalendarStoreError:
+        except Exception:
             flush()
             raise
         return upserted
@@ -488,17 +507,25 @@ class IcsSyncService:
         self,
         source_id: str,
         collection: str,
-        current_name: str,
-        current_color: str,
-        current_timezone: str,
         *,
         cal_name: str | None,
         cal_timezone: str | None,
+        stats: RunStats | None = None,
     ) -> None:
         if not cal_name and not cal_timezone:
             return
+        # Re-read after the (possibly long) feed fetch so an owner rename
+        # during sync is not planned against a stale pre-fetch name.
         with self._uow.begin() as tx:
-            taken = {row.name for row in tx.sources.list_all() if row.id != source_id}
+            row = tx.sources.get(source_id)
+            if row is None:
+                return
+            current_name = row.name
+            current_color = row.color
+            current_timezone = row.timezone
+            taken = {
+                item.name for item in tx.sources.list_all() if item.id != source_id
+            }
         plan = plan_feed_meta(
             current_name,
             current_timezone,
@@ -508,6 +535,7 @@ class IcsSyncService:
         )
         if plan.rename is None and plan.timezone is None:
             return
+        renamed_in_store = False
         if plan.rename is not None:
             try:
                 self._store.update_properties(collection, plan.rename, current_color)
@@ -515,27 +543,67 @@ class IcsSyncService:
                 raise CalendarStoreError(
                     "The calendar could not be saved.",
                     operation="update",
+                    stats=stats,
                 ) from exc
+            renamed_in_store = True
         stamp = self._clock.utc_stamp()
-        with self._uow.begin() as tx:
-            row = tx.sources.get(source_id)
-            if row is None:
+        try:
+            with self._uow.begin() as tx:
+                row = tx.sources.get(source_id)
+                if row is None:
+                    return
+                updated = SourceRecord(
+                    id=row.id,
+                    kind=row.kind,
+                    name=plan.rename if plan.rename is not None else row.name,
+                    color=row.color,
+                    collection_path=row.collection_path,
+                    enabled=row.enabled,
+                    timezone=(
+                        plan.timezone if plan.timezone is not None else row.timezone
+                    ),
+                    created_at=row.created_at,
+                    updated_at=stamp,
+                    poll_seconds=row.poll_seconds,
+                    ics_url=row.ics_url,
+                    ics_allow_http=row.ics_allow_http,
+                )
+                tx.sources.save(updated)
+        except ConflictError:
+            # Name collision: keep event writes + cursor; roll back displayname.
+            if renamed_in_store:
+                try:
+                    self._store.update_properties(
+                        collection, current_name, current_color
+                    )
+                except CalendarStoreError as exc:
+                    raise CalendarStoreError(
+                        "The calendar could not be saved.",
+                        operation="update",
+                        stats=stats,
+                    ) from exc
+            if plan.timezone is None:
                 return
-            updated = SourceRecord(
-                id=row.id,
-                kind=row.kind,
-                name=plan.rename if plan.rename is not None else row.name,
-                color=row.color,
-                collection_path=row.collection_path,
-                enabled=row.enabled,
-                timezone=(plan.timezone if plan.timezone is not None else row.timezone),
-                created_at=row.created_at,
-                updated_at=stamp,
-                poll_seconds=row.poll_seconds,
-                ics_url=row.ics_url,
-                ics_allow_http=row.ics_allow_http,
-            )
-            tx.sources.save(updated)
+            with self._uow.begin() as tx:
+                row = tx.sources.get(source_id)
+                if row is None:
+                    return
+                tx.sources.save(
+                    SourceRecord(
+                        id=row.id,
+                        kind=row.kind,
+                        name=row.name,
+                        color=row.color,
+                        collection_path=row.collection_path,
+                        enabled=row.enabled,
+                        timezone=plan.timezone,
+                        created_at=row.created_at,
+                        updated_at=stamp,
+                        poll_seconds=row.poll_seconds,
+                        ics_url=row.ics_url,
+                        ics_allow_http=row.ics_allow_http,
+                    )
+                )
 
     def _status_view(
         self, row: SourceRecord, state: SyncStateRecord | None

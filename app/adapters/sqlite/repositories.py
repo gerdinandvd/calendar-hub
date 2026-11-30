@@ -302,11 +302,16 @@ class SqliteMappingRepository:
     def remember_batch(self, mappings: list[EventMappingRecord]) -> None:
         if not mappings:
             return
-        source_ids = {mapping.source_id for mapping in mappings}
+        by_source: dict[str, set[str]] = {}
+        for mapping in mappings:
+            by_source.setdefault(mapping.source_id, set()).add(mapping.external_id)
         existing: dict[tuple[str, str], EventMappingRow] = {}
-        for source_id in source_ids:
+        for source_id, external_ids in by_source.items():
             rows = self._session.scalars(
-                select(EventMappingRow).where(EventMappingRow.source_id == source_id)
+                select(EventMappingRow).where(
+                    EventMappingRow.source_id == source_id,
+                    EventMappingRow.external_id.in_(external_ids),
+                )
             ).all()
             for row in rows:
                 existing[(row.source_id, row.external_id)] = row
@@ -316,17 +321,17 @@ class SqliteMappingRepository:
             when = mapping.last_synced_at or ""
             if row is None:
                 mid = mapping.id or str(uuid.uuid4())
-                self._session.add(
-                    EventMappingRow(
-                        id=mid,
-                        source_id=mapping.source_id,
-                        external_id=mapping.external_id,
-                        ical_uid=mapping.ical_uid,
-                        external_version=mapping.external_version or "",
-                        last_synced_at=when,
-                        deleted_at=mapping.deleted_at,
-                    )
+                created = EventMappingRow(
+                    id=mid,
+                    source_id=mapping.source_id,
+                    external_id=mapping.external_id,
+                    ical_uid=mapping.ical_uid,
+                    external_version=mapping.external_version or "",
+                    last_synced_at=when,
+                    deleted_at=mapping.deleted_at,
                 )
+                self._session.add(created)
+                existing[key] = created
                 continue
             row.ical_uid = mapping.ical_uid
             row.external_version = mapping.external_version or ""
