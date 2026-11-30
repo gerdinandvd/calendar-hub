@@ -55,7 +55,7 @@ def test_owner_ics_paths_are_read_only_and_others_writable() -> None:
     assert "collection: .*\npermissions: RrWw" in text
     assert "collection: ^owner$\npermissions: R" in text
     assert "collection: ^owner/ics-.*\npermissions: Rr" in text
-    assert "collection: ^owner/(?!ics-).*\npermissions: RrWw" in text
+    assert "collection: ^owner/(?!ics-).*\npermissions: Rrw" in text
     assert text.index("^owner/ics-") < text.index("^owner/(?!ics-)")
     assert re.fullmatch(r"^owner/ics-.*", "owner/ics-abc")
     assert re.fullmatch(r"^owner/(?!ics-).*", "owner/private-1")
@@ -68,7 +68,7 @@ def test_rights_fullmatch_matrix_for_owner_and_internal() -> None:
         ("", "R", "RrWw"),
         ("owner", "R", "RrWw"),
         ("owner/ics-d049d6d9-0a8b-40e8-8a18-f268c97be38e", "Rr", "RrWw"),
-        ("owner/2db39297-b761-4432-8241-356ac9224285", "RrWw", "RrWw"),
+        ("owner/2db39297-b761-4432-8241-356ac9224285", "Rrw", "RrWw"),
     ]
     for path, owner_perm, internal_perm in cases:
         assert _authorize(rules, "owner", path) == owner_perm, path
@@ -88,5 +88,5 @@ def test_dotted_owner_name_is_escaped_in_collection_patterns() -> None:
     rules = _parse_rules(text)
     assert r"user\.name" in text
     assert _authorize(rules, "user.name", "user.name/ics-x") == "Rr"
-    assert _authorize(rules, "user.name", "user.name/private-1") == "RrWw"
+    assert _authorize(rules, "user.name", "user.name/private-1") == "Rrw"
     assert _authorize(rules, "username", "user.name/ics-x") is None

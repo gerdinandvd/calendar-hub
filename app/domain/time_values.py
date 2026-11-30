@@ -11,6 +11,10 @@ from app.domain.errors import TimeValueError
 _DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _CLOCK = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$")
 _RRULE = re.compile(r"^FREQ=(DAILY|WEEKLY|MONTHLY|YEARLY)(;[A-Z0-9-]+=[A-Z0-9,+-]+)*$")
+_ALLOWED_FREQS = frozenset({"DAILY", "WEEKLY", "MONTHLY", "YEARLY"})
+_DENIED_BY = frozenset({"BYHOUR", "BYMINUTE", "BYSECOND"})
+_MAX_INTERVAL = 366
+_MAX_BYSETPOS = 366
 STATUSES = {
     "confirmed": "CONFIRMED",
     "tentative": "TENTATIVE",
@@ -69,7 +73,55 @@ def map_rrule(value: object) -> str | None:
         return None
     if not isinstance(value, str) or _RRULE.fullmatch(value) is None:
         raise TimeValueError("Enter a valid recurrence rule.")
+    if not rrule_safe(value):
+        raise TimeValueError("Enter a valid recurrence rule.")
     return value
+
+
+def rrule_safe(rule: str) -> bool:
+    """True when FREQ is daily+ and sub-daily BY*/extreme INTERVAL/BYSETPOS are absent."""
+
+    body = rule.strip()
+    if body.upper().startswith("RRULE:"):
+        body = body[6:]
+    if not body:
+        return False
+    freq: str | None = None
+    for part in body.split(";"):
+        if not part or "=" not in part:
+            return False
+        key, raw = part.split("=", 1)
+        name = key.strip().upper()
+        value = raw.strip()
+        if not name or not value:
+            return False
+        if name == "FREQ":
+            freq = value.upper()
+            if freq not in _ALLOWED_FREQS:
+                return False
+            continue
+        if name in _DENIED_BY:
+            return False
+        if name == "INTERVAL":
+            try:
+                interval = int(value)
+            except ValueError:
+                return False
+            if interval < 1 or interval > _MAX_INTERVAL:
+                return False
+            continue
+        if name == "BYSETPOS":
+            for token in value.split(","):
+                token = token.strip()
+                if not token:
+                    return False
+                try:
+                    position = int(token)
+                except ValueError:
+                    return False
+                if position == 0 or abs(position) > _MAX_BYSETPOS:
+                    return False
+    return freq is not None
 
 
 def timezone_ok(value: object) -> bool:

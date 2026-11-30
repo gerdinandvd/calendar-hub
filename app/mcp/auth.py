@@ -10,6 +10,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.application.agent import AgentService
 from app.domain.agent import MAX_BODY
 from app.domain.errors import ForbiddenError, RateLimitedError, UnauthorizedError
+from app.proxy import client_ip, parse_cidrs
 
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
@@ -23,21 +24,23 @@ class AgentBearerMiddleware:
         *,
         agent_service: AgentService,
         max_body: int = MAX_BODY,
+        trusted_proxies: frozenset[str] | tuple[str, ...] = frozenset(),
     ) -> None:
         self.app = app
         self.agent_service = agent_service
         self.max_body = max_body
+        self.trusted_cidrs = parse_cidrs(trusted_proxies)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         headers = _header_map(scope)
-        client_ip = _client_ip(scope, headers)
+        address = client_ip(scope, headers, trusted_cidrs=self.trusted_cidrs)
         try:
             verified = self.agent_service.authenticate(
                 headers.get("authorization"),
-                client_ip=client_ip,
+                client_ip=address,
                 write=False,
             )
         except UnauthorizedError as exc:
@@ -76,18 +79,6 @@ def _header_map(scope: Scope) -> dict[str, str]:
         if key not in found:
             found[key] = value.decode("latin-1")
     return found
-
-
-def _client_ip(scope: Scope, headers: Mapping[str, str]) -> str:
-    forwarded = headers.get("x-forwarded-for", "")
-    if forwarded:
-        parts = [part.strip() for part in forwarded.split(",") if part.strip()]
-        if parts:
-            return parts[-1]
-    client = scope.get("client")
-    if isinstance(client, tuple | list) and client:
-        return str(client[0])
-    return "unknown"
 
 
 def _check_content_length(

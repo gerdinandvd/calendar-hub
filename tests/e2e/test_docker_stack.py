@@ -588,6 +588,23 @@ def test_caldav_discovery_and_ics_readonly_acl(stack: dict[str, str]) -> None:
         )
         assert status in {200, 201, 204}, status
 
+        # Owner Rrw: event PUT works, but capital-W collection DELETE/MKCALENDAR do not.
+        status, _, _ = _https("DELETE", private_collection, {"Authorization": owner})
+        assert status in {401, 403}, status
+        mk_body = (
+            b"<?xml version='1.0' encoding='utf-8'?>"
+            b"<C:mkcalendar xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:caldav'>"
+            b"<D:set><D:prop><D:displayname>orphan</D:displayname></D:prop></D:set>"
+            b"</C:mkcalendar>"
+        )
+        status, _, _ = _https(
+            "MKCALENDAR",
+            f"/radicale/{quote(user)}/owner-created/",
+            {"Authorization": owner, "Content-Type": "application/xml"},
+            mk_body,
+        )
+        assert status in {401, 403}, status
+
         status, ics_props = _propfind(ics_collection, owner)
         assert status == 207, ics_props[:300]
         status, private_props = _propfind(private_collection, owner)

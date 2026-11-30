@@ -10,7 +10,7 @@ A personal calendar hub that brings private CalDAV calendars and external ICS fe
 cp .env.example .env
 ```
 
-2. Edit `.env` and set your credentials (`HUB_USER`, `HUB_PASSWORD`, `HUB_INTERNAL_USER`, `HUB_INTERNAL_PASSWORD`, `HUB_SECRET_KEY`, and `KOPIA_PASSWORD`). Keep `HUB_SECRET_KEY` outside your backup destinations.
+2. Edit `.env` and set your credentials (`HUB_USER`, `HUB_PASSWORD`, `HUB_INTERNAL_USER`, `HUB_INTERNAL_PASSWORD`, `HUB_SECRET_KEY`, `HUB_PROXY_SECRET`, and `KOPIA_PASSWORD`). Keep `HUB_SECRET_KEY` outside your backup destinations.
 
 3. Start the stack:
 

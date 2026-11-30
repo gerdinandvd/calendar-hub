@@ -205,6 +205,111 @@ def test_fetcher_rejects_redirect_to_blocked_ip_and_scheme_change(
         _stop_server(server)
 
 
+def test_fetcher_never_reattaches_authorization_after_cross_origin_hop() -> None:
+    seen: list[tuple[str, str | None]] = []
+    ports: dict[str, int] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append((self.path, self.headers.get("Authorization")))
+            if self.path == "/a1":
+                self.send_response(302)
+                self.send_header("Location", f"http://b.example:{ports['b']}/b")
+                self.end_headers()
+                return
+            if self.path == "/b":
+                self.send_response(302)
+                self.send_header("Location", f"http://a.example:{ports['a']}/a2")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(_VALID_ICS)))
+            self.end_headers()
+            self.wfile.write(_VALID_ICS)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server_a, port_a = _feed_server(Handler)
+    server_b, port_b = _feed_server(Handler)
+    ports["a"] = port_a
+    ports["b"] = port_b
+    try:
+        fetcher = HttpFeedFetcher(host_addresses=lambda _host: ["127.0.0.1"])
+        result = fetcher.fetch(
+            f"http://a.example:{port_a}/a1",
+            allow_http=True,
+            authorization="Bearer secret",
+            cursor=None,
+            source_timezone="UTC",
+            timeout=2,
+        )
+        assert not isinstance(result, NotModified)
+        assert seen == [
+            ("/a1", "Bearer secret"),
+            ("/b", None),
+            ("/a2", None),
+        ]
+    finally:
+        _stop_server(server_a)
+        _stop_server(server_b)
+
+
+def test_fetcher_invalid_port_is_feed_error() -> None:
+    fetcher = HttpFeedFetcher(host_addresses=lambda _host: ["127.0.0.1"])
+    with pytest.raises(FeedFetchError) as exc:
+        fetcher.fetch(
+            "http://feeds.example:99999/cal.ics",
+            allow_http=True,
+            authorization=None,
+            cursor=None,
+            source_timezone="UTC",
+        )
+    assert exc.value.args[0] == "feed_fetch"
+
+
+def test_fetcher_slow_drip_respects_wall_clock_budget() -> None:
+    import time as _time
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            # Slow-drip body chunks; client must stop under the wall-clock budget.
+            for _ in range(40):
+                try:
+                    self.wfile.write(b"x" * 256)
+                    self.wfile.flush()
+                except OSError:
+                    return
+                _time.sleep(0.05)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server, port = _feed_server(Handler)
+    try:
+        # Multi-IP list: budget must cover every address attempt + read chunks.
+        addresses = ["127.0.0.1", "127.0.0.1"]
+        fetcher = HttpFeedFetcher(host_addresses=lambda _host: list(addresses))
+        started = _time.monotonic()
+        with pytest.raises(FeedFetchError) as exc:
+            fetcher.fetch(
+                f"http://feeds.example:{port}/slow",
+                allow_http=True,
+                authorization=None,
+                cursor=None,
+                source_timezone="UTC",
+                timeout=0.2,
+            )
+        elapsed = _time.monotonic() - started
+        assert exc.value.args[0] == "feed_timeout"
+        # timeout + small skew for scheduling; must not run out the full drip.
+        assert elapsed < 0.55
+    finally:
+        _stop_server(server)
+
+
 def test_fetcher_strips_authorization_on_port_or_host_change() -> None:
     seen: list[str | None] = []
     target_url: list[str] = []

@@ -19,6 +19,8 @@ def test_settings_from_env_defaults() -> None:
     assert settings.litestream_heartbeat_path == ""
     assert settings.kopia_status_path == ""
     assert settings.ics_allow_hosts == frozenset()
+    assert settings.trusted_proxies == frozenset()
+    assert settings.proxy_secret == ""
 
 
 def test_settings_from_env_reads_values() -> None:
@@ -36,6 +38,8 @@ def test_settings_from_env_reads_values() -> None:
             "HUB_LITESTREAM_HEARTBEAT_PATH": "/run/litestream.beat",
             "HUB_KOPIA_STATUS_PATH": "/run/kopia.status",
             "HUB_ICS_ALLOW_HOSTS": " Host.Docker.Internal , , lan.local ",
+            "HUB_TRUSTED_PROXIES": " 10.0.0.0/8 , 172.16.0.0/12 ",
+            "HUB_PROXY_SECRET": " proxy-secret ",
         }
     )
     assert settings.sqlite_path == Path("/data/hub.sqlite")
@@ -50,6 +54,8 @@ def test_settings_from_env_reads_values() -> None:
     assert settings.litestream_heartbeat_path == "/run/litestream.beat"
     assert settings.kopia_status_path == "/run/kopia.status"
     assert settings.ics_allow_hosts == frozenset({"host.docker.internal", "lan.local"})
+    assert settings.trusted_proxies == frozenset({"10.0.0.0/8", "172.16.0.0/12"})
+    assert settings.proxy_secret == "proxy-secret"
 
 
 def test_settings_ics_timeout_rejects_non_positive() -> None:

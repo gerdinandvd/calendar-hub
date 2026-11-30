@@ -157,7 +157,6 @@ def test_mutation_guard_enforces_sec_fetch_site_and_origin(
             {"Origin": "not-a-url"},
             {"Origin": "http://testserver:9999"},
             {"Origin": "http://testserver/extra"},
-            {"Origin": "http://testserver", "X-Forwarded-Proto": "https"},
             {"Origin": "https://testserver"},
             {"Origin": "http://testserver", "Host": ""},
         ):
@@ -168,28 +167,41 @@ def test_mutation_guard_enforces_sec_fetch_site_and_origin(
             assert resp.status_code == 403, bad_headers
             assert hits["ui"] == 0
 
+        # Spoofed X-Forwarded-Proto from an untrusted peer is ignored (no trust configured).
+        spoofed = client.post(
+            "/ui-probe",
+            headers={
+                "HX-Request": "true",
+                "Origin": "http://testserver",
+                "X-Forwarded-Proto": "https",
+            },
+        )
+        assert spoofed.status_code == 200
+        assert hits["ui"] == 1
+
+        # Duplicate Origin / Sec-Fetch-Site fail closed.
+        dup = client.post(
+            "/ui-probe",
+            headers=[
+                ("HX-Request", "true"),
+                ("Origin", "http://testserver"),
+                ("Origin", "https://evil.example"),
+            ],
+        )
+        assert dup.status_code == 403
+        assert hits["ui"] == 1
+
         # Allowed Sec-Fetch-Site and matching Origin pass through.
         for ok_headers in (
             {"Sec-Fetch-Site": "same-origin", "Origin": "http://testserver"},
             {"Sec-Fetch-Site": "none"},
-            {
-                "Host": "localhost:8443",
-                "X-Forwarded-Proto": "https",
-                "Origin": "https://localhost:8443",
-                "Sec-Fetch-Site": "same-origin",
-            },
-            {
-                "Host": "cal.example:443",
-                "X-Forwarded-Proto": "https",
-                "Origin": "https://cal.example",
-            },
         ):
             resp = client.post(
                 "/ui-probe",
                 headers={"HX-Request": "true", **ok_headers},
             )
             assert resp.status_code == 200, ok_headers
-        assert hits["ui"] == 4
+        assert hits["ui"] == 3
 
 
 def test_security_headers_and_static_app_script(hub_client: TestClient) -> None:
