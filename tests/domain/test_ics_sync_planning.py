@@ -5,15 +5,20 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
+from app.domain.errors import ValidationError
 from app.domain.ics_sync import (
     MAX_FEED_NAME_LENGTH,
     deterministic_ical_uid,
     dump_cursor,
     event_path,
+    is_safe_event_resource_id,
     load_cursor,
     plan_feed_meta,
     plan_snapshot,
     select_due_source_ids,
+    validate_event_resource_id,
 )
 from app.domain.types import (
     CalendarEvent,
@@ -262,6 +267,29 @@ def test_select_due_source_ids_respects_kind_status_interval_and_clock() -> None
     assert at_boundary == ["ics-ok", "ics-never", "ics-bad-stamp"]
 
 
-def test_event_path_normalizes_slash_and_quotes_uid() -> None:
+def test_event_path_quotes_safe_uid_as_collection_child() -> None:
     assert event_path("/owner/ics-1", "abc-123") == "/owner/ics-1/abc-123.ics"
-    assert event_path("/owner/ics-1/", "a b/c") == "/owner/ics-1/a%20b%2Fc.ics"
+    assert event_path("/owner/ics-1/", "a b@c") == "/owner/ics-1/a%20b%40c.ics"
+
+
+def test_event_path_rejects_path_unsafe_identities() -> None:
+    for bad in (
+        "",
+        "a/b",
+        "a\\b",
+        "..",
+        ".",
+        "../ics-x/y",
+        "a\0b",
+        "a\nb",
+        "a\x7fb",
+    ):
+        assert is_safe_event_resource_id(bad) is False
+        with pytest.raises(ValidationError) as exc_info:
+            validate_event_resource_id(bad)
+        assert exc_info.value.code == "invalid_event_id"
+        with pytest.raises(ValidationError):
+            event_path("/owner/ics-1/", bad)
+
+    assert is_safe_event_resource_id("uid:abc-123@example") is True
+    assert is_safe_event_resource_id("random-slug") is True

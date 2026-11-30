@@ -37,12 +37,40 @@ from app.domain.types import CalendarEvent, VerifiedToken
 
 def test_opaque_event_id_roundtrip_and_determinism() -> None:
     secret = "test-secret-key"
-    first = encode_event_id("src-1", "uid:abc/123@example", secret=secret)
-    second = encode_event_id("src-1", "uid:abc/123@example", secret=secret)
+    first = encode_event_id("src-1", "uid:abc-123@example", secret=secret)
+    second = encode_event_id("src-1", "uid:abc-123@example", secret=secret)
     assert first == second
     assert "/" not in first
     assert "=" not in first
-    assert decode_event_id(first, secret=secret) == ("src-1", "uid:abc/123@example")
+    assert decode_event_id(first, secret=secret) == ("src-1", "uid:abc-123@example")
+
+
+def test_opaque_event_id_rejects_path_unsafe_resource_ids() -> None:
+    secret = "test-secret-key"
+    for bad in ("abc/123", "a\\b", "..", "../ics-x/y", "a\0b", "a\nb", ""):
+        with pytest.raises(ValidationError) as exc_info:
+            encode_event_id("src-1", bad, secret=secret)
+        assert exc_info.value.code == "invalid_event_id"
+
+    # A previously signed payload with a path-unsafe resource id must fail closed.
+    import base64
+    import hashlib
+    import hmac
+    import json
+
+    key = hashlib.sha256(
+        b"calendar-hub:opaque-event-id:v1:" + secret.encode("utf-8")
+    ).digest()
+    raw = json.dumps(["src-1", "abc/123"], separators=(",", ":")).encode("utf-8")
+    enc = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    sig = (
+        base64.urlsafe_b64encode(
+            hmac.new(key, f"v1.{enc}".encode("ascii"), hashlib.sha256).digest()
+        )
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    assert decode_event_id(f"v1.{enc}.{sig}", secret=secret) is None
 
 
 def test_opaque_event_id_rejects_tampering_and_wrong_key() -> None:

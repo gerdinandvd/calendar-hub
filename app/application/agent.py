@@ -44,12 +44,13 @@ from app.domain.errors import (
     ForbiddenError,
     NotFoundError,
     RateLimitedError,
+    SecretKeyError,
     UnauthorizedError,
     ValidationError,
 )
 from app.domain.expand import expand_object
 from app.domain.ical import build_object, build_vcalendar, parse_vcalendar
-from app.domain.ics_sync import event_path
+from app.domain.ics_sync import event_path, is_safe_event_resource_id
 from app.domain.types import (
     CalendarObject,
     SourceRecord,
@@ -234,6 +235,11 @@ class AgentService:
         self._require_writable_source(source_id)
         ical_uid = str(uuid.uuid4())
         stamp = self._ical_stamp()
+        # Validate secret / opaque id before any Radicale write so a missing
+        # secret cannot leave an orphan href.
+        event_id = encode_event_id(
+            source_id, ical_uid, secret=self._settings.secret_key
+        )
         with self._coordinator.acquire(source_id):
             source = self._require_writable_source(source_id)
             if parsed["timezone"] is None and not parsed["all_day"]:
@@ -249,9 +255,6 @@ class AgentService:
             body = build_vcalendar(event).encode("utf-8")
             path = event_path(source.collection_path, ical_uid)
             self._store.put_event(path, body, fresh=True)
-        event_id = encode_event_id(
-            source.id, ical_uid, secret=self._settings.secret_key
-        )
         self._audit.log_mutation(
             actor="agent",
             source_id=source.id,
@@ -414,18 +417,18 @@ class AgentService:
         return decoded
 
     def _load_live(self, event_id: str) -> tuple[SourceRecord, str, CalendarObject]:
-        source_id, ical_uid = self._decode_id(event_id)
+        source_id, resource_id = self._decode_id(event_id)
         with self._uow.begin() as tx:
             source = tx.sources.get(source_id)
         if source is None or not source.enabled:
             raise NotFoundError("Not found.")
-        obj = self._read_calendar_object(source, ical_uid)
-        return source, ical_uid, obj
+        obj = self._read_calendar_object(source, resource_id)
+        return source, resource_id, obj
 
     def _read_calendar_object(
-        self, source: SourceRecord, ical_uid: str
+        self, source: SourceRecord, resource_id: str
     ) -> CalendarObject:
-        path = event_path(source.collection_path, ical_uid)
+        path = event_path(source.collection_path, resource_id)
         payload = self._store.get_event(path)
         if payload is None:
             raise NotFoundError("Not found.")
@@ -457,14 +460,19 @@ class AgentService:
                 end=end,
             )
             for href, payload in raw_items:
-                fallback_uid = uid_from_href(href)
+                # Opaque MCP ids identify the CalDAV href stem, not UID.
+                resource_id = uid_from_href(href)
+                if not is_safe_event_resource_id(resource_id):
+                    continue
+                try:
+                    event_id = encode_event_id(source.id, resource_id, secret=secret)
+                except (ValidationError, SecretKeyError):
+                    continue
                 try:
                     objects = parse_vcalendar(payload.decode("utf-8"), source.timezone)
                 except (UnicodeDecodeError, CalendarParseError):
                     continue
                 for obj in objects:
-                    uid = obj.uid or fallback_uid
-                    event_id = encode_event_id(source.id, uid, secret=secret)
                     try:
                         occurrences = expand_object(obj, start, end)
                     except (TypeError, ValueError):

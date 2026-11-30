@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from app.domain.errors import SecretKeyError, ValidationError
+from app.domain.ics_sync import is_safe_event_resource_id, validate_event_resource_id
 from app.domain.types import (
     AgentScope,
     CalendarEvent,
@@ -72,14 +73,19 @@ def _b64url_decode(text: str) -> bytes | None:
     return decoded
 
 
-def encode_event_id(source_id: str, ical_uid: str, *, secret: str) -> str:
-    """Encode (source_id, ical_uid) into a deterministic, HMAC-authenticated ID."""
+def encode_event_id(source_id: str, resource_id: str, *, secret: str) -> str:
+    """Encode (source_id, resource slug) into a deterministic, HMAC-authenticated ID.
 
-    if not source_id or not ical_uid:
+    ``resource_id`` is the CalDAV href stem (single path segment), not necessarily
+    the iCalendar UID.
+    """
+
+    if not source_id:
         raise ValidationError("Invalid event identity.", code="invalid_event_id")
+    validate_event_resource_id(resource_id)
     key = _event_id_key(secret)
     raw_payload = json.dumps(
-        [source_id, ical_uid],
+        [source_id, resource_id],
         separators=(",", ":"),
         ensure_ascii=False,
     ).encode("utf-8")
@@ -90,7 +96,7 @@ def encode_event_id(source_id: str, ical_uid: str, *, secret: str) -> str:
 
 
 def decode_event_id(event_id: str, *, secret: str) -> tuple[str, str] | None:
-    """Verify HMAC and decode an opaque event ID into (source_id, ical_uid)."""
+    """Verify HMAC and decode an opaque event ID into (source_id, resource slug)."""
 
     key = _event_id_key(secret)
     if not isinstance(event_id, str) or not event_id or not event_id.isascii():
@@ -123,6 +129,8 @@ def decode_event_id(event_id: str, *, secret: str) -> tuple[str, str] | None:
         or not parsed[0]
         or not parsed[1]
     ):
+        return None
+    if not is_safe_event_resource_id(parsed[1]):
         return None
     return parsed[0], parsed[1]
 
